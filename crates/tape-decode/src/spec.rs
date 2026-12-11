@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::decode::{
     gen_chroma_heterodyne, ChromaFftFilter, ChromaSepClass, BLOCKCUT, BLOCKCUT_END, BLOCKSIZE,
-    SECAM_LO_TRIM_LIMIT_HZ,
+    SECAM_LO_TRIM_LIMIT_HZ, CrosshatchPlan,
 };
 use crate::optimized::{narrow_sos, SincLut};
 use crate::request::{
@@ -146,6 +146,7 @@ pub struct DecoderSpec {
     pub(crate) rf_field_order_confidence: i64,
     pub(crate) rf_saved_levels: bool,
     pub(crate) rf_y_comb: f32,
+    pub(crate) crosshatch: Option<CrosshatchPlan>,
     pub(crate) rf_write_chroma: bool,
     pub(crate) chroma_output: bool,
     pub(crate) rf_skip_hsync_refine: bool,
@@ -218,6 +219,11 @@ impl DecoderSpec {
     /// Opt in to the profile's FIR luma equalizer. The original constructor
     /// and all existing profiles keep their original behavior.
     pub fn new_with_luma_fir_eq(request: &DecodeRequest, enable_fir: bool) -> Result<Self> {
+        Self::new_with_crosshatch(request, enable_fir, false)
+    }
+
+    /// Opt in independently to FIR and experimental post-TBC crosshatch removal.
+    pub fn new_with_crosshatch(request: &DecodeRequest, enable_fir: bool, enable_crosshatch: bool) -> Result<Self> {
         let sys_params = &request.decode_profile.sys_params;
         let decoder_params = &request.decode_profile.decoder_params;
         let decode_options = &request.decode_profile.decode_options;
@@ -373,6 +379,27 @@ impl DecoderSpec {
         // color-under format; only producing the chroma output is optional.
         let rf_write_chroma = is_color_under;
         let chroma_output = rf_write_chroma && !request.skip_chroma;
+        let crosshatch = if enable_crosshatch {
+            if request.rf_export_raw_tbc || !chroma_output {
+                bail!("--crosshatch-remove requires encoded luma and --chroma-out");
+            }
+            // Only standard VHS-like color-under geometries are supported.
+            let pal = match (rf_color_system, sys_params.frame_lines, sys_params.outlinelen) {
+                (ColorSystem::Pal, LineSystem::Line625, 1135) => true,
+                (ColorSystem::Ntsc, LineSystem::Line525, 910) => false,
+                _ => bail!("--crosshatch-remove supports standard PAL and NTSC color-under geometry only"),
+            };
+            let carrier = decoder_params.color_under_carrier;
+            if !(600_000.0..=660_000.0).contains(&carrier) {
+                bail!("--crosshatch-remove requires a VHS-like color-under carrier");
+            }
+            CrosshatchPlan::new(
+                sys_params.outlinelen, tbc_sample_rate, sys_params.line_period,
+                pal, decoder_params.crosshatch.clone().unwrap_or_default(),
+            )?
+        } else {
+            None
+        };
         if chroma_output && sys_params.burst_abs_ref.is_none() {
             bail!("chroma output requires the format's burst_abs_ref");
         }
@@ -881,6 +908,7 @@ impl DecoderSpec {
             rf_field_order_confidence: request.rf_field_order_confidence,
             rf_saved_levels: request.rf_saved_levels,
             rf_y_comb,
+            crosshatch,
             rf_write_chroma,
             chroma_output,
             rf_skip_hsync_refine: request.rf_skip_hsync_refine,

@@ -163,6 +163,10 @@ struct DecodeArgs {
     #[arg(long, conflicts_with = "export_raw_tbc")]
     luma_fir_eq: bool,
 
+    /// Enable configurable fast crosshatch removal (experimental; requires chroma output).
+    #[arg(long, conflicts_with = "export_raw_tbc", requires = "chroma_out")]
+    crosshatch_remove: bool,
+
     /// Luma output path, or `-` to write to standard output.
     #[arg(long)]
     luma_out: PathBuf,
@@ -484,7 +488,7 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
         bail!("metadata output cannot be standard output");
     }
     // Every option is checked before an output file is created.
-    let mut spec = Arc::new(DecoderSpec::new_with_luma_fir_eq(&request, cli.luma_fir_eq)?);
+    let mut spec = Arc::new(DecoderSpec::new_with_crosshatch(&request, cli.luma_fir_eq, cli.crosshatch_remove)?);
     if cli.chroma_out.is_some() && !spec.decodes_chroma() {
         bail!("--chroma-out: the profile is monochrome and decodes no chroma");
     }
@@ -560,7 +564,7 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
         };
         let trim = calibrate_secam_lo_trim(
             &mut reader,
-            Arc::new(DecoderSpec::new_with_luma_fir_eq(&calibration, cli.luma_fir_eq)?),
+            Arc::new(DecoderSpec::new_with_crosshatch(&calibration, cli.luma_fir_eq, cli.crosshatch_remove)?),
             start_offset,
             SECAM_CALIBRATION_FIELDS,
         )?;
@@ -571,7 +575,7 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
                     "SECAM servo two-pass: converged LO trim {trim:.0} Hz, starting decode"
                 );
                 request.secam_lo_trim = Some(trim);
-                spec = Arc::new(DecoderSpec::new_with_luma_fir_eq(&request, cli.luma_fir_eq)?);
+                spec = Arc::new(DecoderSpec::new_with_crosshatch(&request, cli.luma_fir_eq, cli.crosshatch_remove)?);
             }
             None => tracing::warn!(
                 "SECAM servo two-pass: no usable carrier measurements, starting decode without a seeded trim"

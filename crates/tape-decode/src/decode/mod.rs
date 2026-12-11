@@ -16,6 +16,8 @@ use sci_rs::signal::filter::design::Sos;
 use serde::{Deserialize, Serialize};
 
 mod chroma;
+mod crosshatch;
+pub(crate) use crosshatch::CrosshatchPlan;
 mod demodblock;
 mod dropouts;
 mod field;
@@ -1572,6 +1574,20 @@ impl Decoder {
                 };
 
                 if write_field {
+                    // After timing, levels, dropout detection and VITS metrics.
+                    // The corrected field is cached once, so duplicates are not
+                    // filtered again. Runs within the existing field workers.
+                    if let Some(plan) = &self.spec.crosshatch {
+                        if let (Some(LumaOutput::Encoded(y)), Some(c)) =
+                            (picture_luma.as_mut(), picture_chroma.as_deref())
+                        {
+                            let x0 = (usectooutpx(&self.spec, self.spec.sys_active_video_us[0]) + BADJ)
+                                .round_ties_even() as usize;
+                            let x1 = (usectooutpx(&self.spec, self.spec.sys_active_video_us[1]) + BADJ)
+                                .round_ties_even() as usize;
+                            plan.apply(y, c, x0, x1, info.drop_outs.as_ref());
+                        }
+                    }
                     let dataset = WriteableField::new(
                         info,
                         picture_luma.take().expect("a valid field has its luma"),

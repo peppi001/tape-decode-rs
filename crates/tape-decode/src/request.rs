@@ -168,6 +168,9 @@ pub struct DecoderParams {
     pub video_hpf_extra_order: usize,
     pub video_lpf_supergauss: bool,
     pub video_custom_luma_filters: Option<Vec<VideoLumaFilter>>,
+    /// Optional post-TBC crosshatch settings, ignored without explicit opt-in.
+    #[serde(default)]
+    pub crosshatch: Option<CrosshatchParams>,
     pub video_rf_peak: Option<RfPeaking>,
     pub video_eq: Option<VideoEqParams>,
     /// Force color system to [`ColorSystem::Monochrome`] to prevent processing.
@@ -199,6 +202,34 @@ pub struct DecoderParams {
     pub fm_audio_channels: Option<FmAudioChannels>,
     pub boost_bpf: Option<BoostBpf>,
     pub boost_ramp: Option<BoostRampFilter>,
+}
+
+/// A separable crosshatch band. Frequencies are in TBC-domain Hz and
+/// cycles per field line (not frame line). A zero strength disables a band.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CrosshatchBand {
+    pub center_hz: f64,
+    /// Approximate half-width at half amplitude of the horizontal response.
+    pub half_width_hz: f64,
+    pub line_phase: f64,
+    pub line_radius: usize,
+    pub strength: f32,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CrosshatchParams {
+    /// None selects standard-specific experimental defaults; [] disables all.
+    pub bands: Option<Vec<CrosshatchBand>>,
+    pub chroma_threshold: f32,
+    pub chroma_ramp: f32,
+    pub max_correction: f32,
+}
+impl Default for CrosshatchParams {
+    fn default() -> Self {
+        Self { bands: None, chroma_threshold: 300.0, chroma_ramp: 1500.0, max_correction: 2500.0 }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]

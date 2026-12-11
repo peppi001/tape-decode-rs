@@ -121,6 +121,33 @@ tape-decode decode \
 
 The FIR response is computed at initialization and combined with the existing luma filter. It does not modify the RF or dedicated sync filter. The enabled mode is experimental: assess image quality, timing, clipping and chroma alignment on representative captures. No built-in coefficients or profiles have been changed.
 
+## Experimental fast crosshatch removal
+
+`--crosshatch-remove` optionally rejects narrow, line-phase-dependent crosshatch bands after TBC resampling and quantization, using the decoded chroma envelope as a confidence gate. It requires `--chroma-out`, standard PAL/NTSC VHS-like color-under geometry, and encoded (not raw) luma. It can be combined with `--luma-fir-eq`. No FFT, additional chroma decode, temporal buffering, or nested worker pool is used. Filtering runs in the existing field workers. This experimental algorithm is not identical to the standalone Crosshatch Fix; quality and throughput must be benchmarked before adopting it.
+
+Optional object inside `decoder_params`:
+
+```json
+"crosshatch": {
+  "bands": [
+    {
+      "center_hz": 1254000,
+      "half_width_hz": 140000,
+      "line_phase": 0.25,
+      "line_radius": 8,
+      "strength": 0.99
+    }
+  ],
+  "chroma_threshold": 300,
+  "chroma_ramp": 1500,
+  "max_correction": 2500
+}
+```
+
+Band frequencies are in TBC-domain Hz. Half-width is approximately the half-amplitude offset of two sliding means; line_phase is 0.25 or 0.5 cycles per field line. Radius must be an even number from 2 to 12, strength 0–1 (0 disables that band), half_width_hz 30000–500000. Up to five bands are supported. Chroma thresholds/ramp and maximum correction are in 16-bit TBC codes. Omit bands for the experimental system defaults (PAL 1.254 MHz; NTSC 40 and 80 cycles per line, approximately 0.629/1.259 MHz); an empty list disables all bands. The default global gate values are shown above. The original profiles and disabled decode path remain unchanged.
+
+The stage preserves original chroma, timing and VITS measurements; it masks dropout neighborhoods, tapers active-area edges, and uses one final bounded subtraction from original luma. It may affect real picture detail that shares the interference's spectral and line-phase signature. NTSC defaults are provisional. No adaptive sub-deemphasis is included on this branch.
+
 ## Using in your project
 
 The tape-decode crate hosting the main decoder can be used as a library in your Rust project. You can also use a `cdylib` to call the decoder from other languages.
