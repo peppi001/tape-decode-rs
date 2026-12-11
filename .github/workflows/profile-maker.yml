@@ -1,0 +1,36 @@
+name: Profile Maker
+on:
+  push:
+    branches: [feature/profile-maker]
+    paths: ['profile-maker/**', '.github/workflows/profile-maker.yml']
+  workflow_dispatch:
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux GUI dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libgl1-mesa-dev libwayland-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev libdbus-1-dev
+      - name: Resolve dependencies
+        working-directory: profile-maker
+        run: cargo generate-lockfile
+      - name: Test
+        working-directory: profile-maker
+        run: cargo test --locked
+      - name: Build
+        working-directory: profile-maker
+        run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: profile-maker-${{ runner.os }}
+          path: |
+            profile-maker/target/release/profile-maker.exe
+            profile-maker/target/release/profile-maker
+            profile-maker/Cargo.lock
+          if-no-files-found: error
