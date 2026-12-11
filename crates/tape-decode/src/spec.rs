@@ -1945,7 +1945,9 @@ fn gen_custom_video_filters(
 }
 
 /// Real, optionally noncausal FIR response for the existing luma FFT.
-/// The finite support is far shorter than the discarded block margins.
+/// At the reference rate, preserve the original arithmetic exactly. At
+/// other rates, preserve tap delays in seconds, taper the correction near
+/// the shared Nyquist limit, and confine the impulse to the block margins.
 /// No extra transform, allocation or per-sample work in the hot path.
 fn gen_luma_fir(
     taps: &[f64],
@@ -1954,10 +1956,9 @@ fn gen_luma_fir(
     freq_hz: f64,
     block_len: usize,
 ) -> Result<Vec<Complex64>> {
-    if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 ||
-        !freq_hz.is_finite() || freq_hz <= 0.0 ||
-        (sample_rate_hz - freq_hz).abs() > freq_hz * 1e-6 {
-        bail!("FIR sample_rate_hz must match the RF input sample rate ({freq_hz} Hz)");
+    if !INPUT_RATE_MHZ.contains(&(sample_rate_hz / 1e6)) ||
+        !INPUT_RATE_MHZ.contains(&(freq_hz / 1e6)) {
+        bail!("FIR reference and input sample rates must be between 2 and 1000 MHz");
     }
     if taps.is_empty() || taps.len() > 129 || anchor >= taps.len() {
         bail!("FIR requires 1 to 129 taps and an anchor inside the tap array");
@@ -1975,6 +1976,11 @@ fn gen_luma_fir(
     if (dc - 1.0).abs() > 1e-6 || l1 > 4.0 {
         bail!("FIR requires unity DC gain (tap sum 1) and sum of absolute taps <= 4");
     }
+    // Keep the original same-rate path bit-identical, including its
+    // tolerance for decimal representations of the capture clock.
+    if (sample_rate_hz - freq_hz).abs() > freq_hz * 1e-6 {
+        return remap_luma_fir(taps, anchor, sample_rate_hz, freq_hz, block_len);
+    }
     let mut response = Vec::with_capacity(block_len / 2 + 1);
     for k in 0..=block_len / 2 {
         let omega = std::f64::consts::TAU * k as f64 / block_len as f64;
@@ -1990,6 +1996,97 @@ fn gen_luma_fir(
         response.push(h);
     }
     Ok(response)
+}
+
+/// Evaluate the original FIR at a physical frequency, rather than at an
+/// index in the new sampling grid. Fractional sample delays are represented
+/// directly in the complex spectrum, retaining the original phase.
+fn remap_luma_fir(
+    taps: &[f64],
+    anchor: usize,
+    reference_hz: f64,
+    input_hz: f64,
+    n: usize,
+) -> Result<Vec<Complex64>> {
+    let identity = Complex64::new(1.0, 0.0);
+    if taps[anchor] == 1.0 &&
+        taps.iter().enumerate().all(|(i, &v)| i == anchor || v == 0.0) {
+        return Ok(vec![identity; n / 2 + 1]);
+    }
+
+    let shared_nyquist = 0.5 * reference_hz.min(input_hz);
+    let taper_start = 0.80 * shared_nyquist;
+    let mut desired = Vec::with_capacity(n / 2 + 1);
+    for k in 0..=n / 2 {
+        let hz = k as f64 * input_hz / n as f64;
+        if hz >= shared_nyquist {
+            desired.push(identity);
+            continue;
+        }
+        let omega = std::f64::consts::TAU * hz / reference_hz;
+        let mut h = Complex64::new(0.0, 0.0);
+        for (i, &tap) in taps.iter().enumerate() {
+            if tap == 0.0 { continue; }
+            let delay = i as f64 - anchor as f64;
+            let (sin, cos) = (-omega * delay).sin_cos();
+            h += Complex64::new(tap * cos, tap * sin);
+        }
+        // Raised-cosine fade of the correction, not of the video itself.
+        // Do not periodically repeat a reference response beyond its Nyquist.
+        let t = ((hz - taper_start) / (shared_nyquist - taper_start)).clamp(0.0, 1.0);
+        let weight = 0.5 * (1.0 + (std::f64::consts::PI * t).cos());
+        desired.push(identity + (h - identity) * weight);
+    }
+    desired[0].im = 0.0;
+    desired[n / 2] = identity;
+
+    // A fractional-delay response has infinite discrete impulse support.
+    // Project the correction onto a short, symmetric, flat-top cosine
+    // window within the existing overlap/discard margins. This prevents
+    // circular-convolution artifacts at block boundaries, even at very
+    // large input/reference ratios. These FFTs are initialization-only.
+    let radius = BLOCKCUT.min(BLOCKCUT_END).min(n / 2 - 1) / 4;
+    if radius == 0 { bail!("FIR remapping needs a larger FFT block"); }
+    let mut impulse = vec![Complex64::new(0.0, 0.0); n];
+    for k in 0..=n / 2 {
+        impulse[k] = desired[k] - identity;
+        if k != 0 && k != n / 2 {
+            impulse[n - k] = impulse[k].conj();
+        }
+    }
+    let mut planner = FftPlanner::<f64>::new();
+    planner.plan_fft_inverse(n).process(&mut impulse);
+    let mut dc = 0.0;
+    for (i, v) in impulse.iter_mut().enumerate() {
+        let d = i.min(n - i);
+        let weight = if d > radius {
+            0.0
+        } else {
+            let t = ((d as f64 / radius as f64 - 0.75) / 0.25).clamp(0.0, 1.0);
+            0.5 * (1.0 + (std::f64::consts::PI * t).cos())
+        };
+        *v = Complex64::new(v.re * weight / n as f64, 0.0);
+        dc += v.re;
+    }
+    // Preserve the original DC exactly (within floating-point rounding).
+    impulse[0].re += desired[0].re - 1.0 - dc;
+    planner.plan_fft_forward(n).process(&mut impulse);
+    impulse.truncate(n / 2 + 1);
+    for v in &mut impulse { *v += identity; }
+    impulse[0] = desired[0];
+    impulse[n / 2].im = 0.0;
+
+    // Quantify approximation error instead of silently claiming exact
+    // preservation for ratios whose physical delays exceed the margin.
+    let max_error = impulse.iter().zip(&desired)
+        .map(|(a, b)| (*a - *b).norm()).fold(0.0_f64, f64::max);
+    if max_error > 0.02 {
+        tracing::warn!(reference_hz, input_hz, max_error,
+            "FIR remapping is approximate at this rate; FFT block margins limit the response");
+    } else {
+        tracing::debug!(reference_hz, input_hz, max_error, "FIR response remapped");
+    }
+    Ok(impulse)
 }
 
 #[cfg(test)]
@@ -2027,6 +2124,47 @@ mod luma_fir_tests {
     }
 
     #[test]
+    fn remapped_response_preserves_physical_frequency_and_phase() {
+        let n = BLOCKSIZE;
+        let taps = [-0.08, 0.16, 1.0, -0.12, 0.04];
+        let reference = gen_luma_fir(&taps, 2, 20e6, 20e6, n).unwrap();
+        let up = gen_luma_fir(&taps, 2, 20e6, 40e6, n).unwrap();
+        let down = gen_luma_fir(&taps, 2, 20e6, 10e6, n).unwrap();
+        for k in (0..n / 10).step_by(32) {
+            assert!((reference[2*k] - up[k]).norm() < 0.002);
+            assert!((reference[k] - down[2*k]).norm() < 0.002);
+        }
+        assert!((up[n / 3] - Complex64::new(1.0, 0.0)).norm() < 0.002);
+        assert_eq!(up[n / 2].im, 0.0);
+        assert_eq!(down[n / 2].im, 0.0);
+    }
+
+    #[test]
+    fn remapping_accepts_capture_rates_and_preserves_identity() {
+        for rate in [2e6, 14_318_181.8, RATE, 20e6, 28_636_363.6, 32e6, 40e6, 48e6, 80e6, 100e6, 1e9] {
+            let h = gen_luma_fir(&[0.0, 1.0, 0.0], 1, RATE, rate, BLOCKSIZE).unwrap();
+            assert!(h.iter().all(|v| *v == Complex64::new(1.0, 0.0)));
+            let h = gen_luma_fir(&[-0.1, 1.0, 0.1], 1, RATE, rate, BLOCKSIZE).unwrap();
+            assert!(h.iter().all(|v| v.re.is_finite() && v.im.is_finite()));
+            assert!((h[0].re - 1.0).abs() < 1e-12);
+            assert_eq!(h[BLOCKSIZE / 2].im, 0.0);
+        }
+    }
+
+    #[test]
+    fn remapping_keeps_impulse_inside_discard_margins() {
+        let n = BLOCKSIZE;
+        let mut h = gen_luma_fir(&[-0.1, 1.0, 0.1], 1, RATE, 40e6, n).unwrap();
+        h.resize(n, Complex64::new(0.0, 0.0));
+        for k in 1..n/2 { h[n-k] = h[k].conj(); }
+        FftPlanner::<f64>::new().plan_fft_inverse(n).process(&mut h);
+        let radius = BLOCKCUT.min(BLOCKCUT_END)/4;
+        for v in &h[radius+1..n-radius] {
+            assert!(v.norm()/n as f64 < 1e-10);
+        }
+    }
+
+    #[test]
     fn rejects_invalid_fir() {
         for (taps, anchor, rate) in [
             (vec![], 0, RATE),
@@ -2035,7 +2173,8 @@ mod luma_fir_tests {
             (vec![0.5], 0, RATE),
             (vec![f64::NAN], 0, RATE),
             (vec![3.0, -2.0], 0, RATE),
-            (vec![1.0], 0, 40e6),
+            (vec![1.0], 0, 0.0),
+            (vec![1.0], 0, f64::NAN),
         ] {
             assert!(gen_luma_fir(&taps, anchor, rate, RATE, BLOCKSIZE).is_err());
         }

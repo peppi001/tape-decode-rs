@@ -328,7 +328,8 @@ pub enum VideoLumaFilter {
         midfreq: f64,
         q: f64,
     },
-    /// Optional real FIR equalizer at the RF input sample rate.
+    /// Optional real FIR equalizer defined at a reference RF sample rate.
+    /// The response is automatically remapped to the actual RF input rate.
     /// taps[anchor] represents zero delay. Earlier taps are advances.
     /// Ignored unless explicitly enabled by the decoder caller.
     Fir {
