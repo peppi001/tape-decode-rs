@@ -10,7 +10,7 @@ pub use decode::{
     BLOCKSIZE,
 };
 pub use request::{
-    BoostBpf, BoostRampFilter, ColorSystem, DecodeOptions, DecodeProfile, DecodeRequest,
+    AdaptiveSubdeempParams, BoostBpf, BoostRampFilter, ColorSystem, DecodeOptions, DecodeProfile, DecodeRequest,
     DecoderParams, DeemphasisParams, FieldOrderAction, FmAudioChannels, Ire0Adjust, LineSystem,
     LogisticParams, NonlinearParams, NotchFilter, RfPeaking, ShelfKind, SysParams, VideoBpf,
     VideoEqBand, VideoEqParams, VideoLumaFilter, WowInterpolation,

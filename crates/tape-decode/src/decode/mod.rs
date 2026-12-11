@@ -15,6 +15,7 @@ use rustfft::Fft;
 use sci_rs::signal::filter::design::Sos;
 use serde::{Deserialize, Serialize};
 
+mod adaptive_subdeemp;
 mod chroma;
 mod demodblock;
 mod dropouts;

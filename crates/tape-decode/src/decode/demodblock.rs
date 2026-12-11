@@ -98,7 +98,7 @@ fn irfft_f32(input: &[Complex32], n: Option<usize>, c2r: &dyn ComplexToReal<f32>
     irfft_owned_f32(input.to_vec(), n, c2r)
 }
 
-fn sub_deemphasis(spec: &DecoderSpec, out_video: &[f32], out_video_fft: &[Complex32]) -> Vec<f32> {
+fn sub_deemphasis(spec: &DecoderSpec, out_video: &[f32], out_video_fft: &[Complex32], env: &[f32]) -> Vec<f32> {
     let nl_high_pass_f = spec
         .video_nl_high_pass_f
         .as_ref()
@@ -167,7 +167,7 @@ fn sub_deemphasis(spec: &DecoderSpec, out_video: &[f32], out_video_fft: &[Comple
     // absent) and collecting through the exact-size zip keeps the loop free of
     // per-sample branches and capacity checks, so it vectorizes.
     let static_gain = static_gain.unwrap_or(0.0);
-    let output = out_video
+    let mut output: Vec<f32> = out_video
         .iter()
         .zip(&hf_part)
         .zip(&amplitude)
@@ -177,6 +177,13 @@ fn sub_deemphasis(spec: &DecoderSpec, out_video: &[f32], out_video_fft: &[Comple
             video - scaled_hf - hf * static_gain
         })
         .collect();
+
+    if let Some(params) = spec.adaptive_subdeemp {
+        super::adaptive_subdeemp::refine(
+            &mut output, &hf_part, &amplitude, static_gain, env,
+            spec.freq_hz(), spec.sys_hz_ire, params,
+        );
+    }
 
     output
 }
@@ -385,7 +392,7 @@ pub(crate) fn decode_video_block(rawdata: &[f32], spec: &DecoderSpec, out: &mut 
     }
 
     if spec.video_subdeemp_enabled {
-        out_video = sub_deemphasis(spec, &out_video, &out_video_fft);
+        out_video = sub_deemphasis(spec, &out_video, &out_video_fft, &env);
     }
 
     if let Some(sos) = spec.video_fsc_notch.as_ref() {

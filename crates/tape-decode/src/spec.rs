@@ -12,7 +12,7 @@ use crate::decode::{
 };
 use crate::optimized::{narrow_sos, SincLut};
 use crate::request::{
-    BoostRampFilter, ColorSystem, DecodeOptions, DecodeRequest, DecoderParams, DeemphasisParams,
+    AdaptiveSubdeempParams, BoostRampFilter, ColorSystem, DecodeOptions, DecodeRequest, DecoderParams, DeemphasisParams,
     FieldOrderAction, Ire0Adjust, LineSystem, NonlinearParams, ShelfKind, SysParams,
     VideoLumaFilter, WowInterpolation,
 };
@@ -188,6 +188,7 @@ pub struct DecoderSpec {
     pub(crate) video_nl_high_pass_f: Option<Vec<Complex32>>,
     pub(crate) video_nldeemp_enabled: bool,
     pub(crate) video_subdeemp_enabled: bool,
+    pub(crate) adaptive_subdeemp: Option<AdaptiveSubdeempParams>,
     /// Deviation the sub-deemphasis measures its amplitude against, in Hz.
     pub(crate) video_sub_deemphasis_deviation: f32,
     pub(crate) video_fsc_notch: Option<Vec<Sos<f32>>>,
@@ -218,6 +219,13 @@ impl DecoderSpec {
     /// Opt in to the profile's FIR luma equalizer. The original constructor
     /// and all existing profiles keep their original behavior.
     pub fn new_with_luma_fir_eq(request: &DecodeRequest, enable_fir: bool) -> Result<Self> {
+        Self::new_with_enhancements(request, enable_fir, false)
+    }
+
+    /// Independent, explicit opt-in to experimental luma enhancements.
+    pub fn new_with_enhancements(
+        request: &DecodeRequest, enable_fir: bool, enable_adaptive_subdeemp: bool,
+    ) -> Result<Self> {
         let sys_params = &request.decode_profile.sys_params;
         let decoder_params = &request.decode_profile.decoder_params;
         let decode_options = &request.decode_profile.decode_options;
@@ -361,6 +369,22 @@ impl DecoderSpec {
 
         let video_subdeemp_enabled =
             decoder_params.nonlinear.use_sub_deemphasis || request.subdeemp;
+        let adaptive_subdeemp = if enable_adaptive_subdeemp {
+            if request.rf_export_raw_tbc {
+                bail!("--adaptive-subdeemp cannot be used with --export-raw-tbc");
+            }
+            if !video_subdeemp_enabled {
+                bail!("--adaptive-subdeemp requires sub-deemphasis in the profile or --subdeemp");
+            }
+            if !sys_params.hz_ire.is_finite() || sys_params.hz_ire <= 0.0 {
+                bail!("Adaptive sub-deemphasis requires a finite positive hz_ire");
+            }
+            let p = decoder_params.nonlinear.adaptive_subdeemp.unwrap_or_default();
+            p.validate()?;
+            if p.strength > 0.0 { Some(p) } else { None }
+        } else {
+            None
+        };
         let video_sub_deemphasis_deviation = sys_params
             .nonlinear_deviation
             .unwrap_or(sys_params.hz_ire * (100.0 - sys_params.vsync_ire));
@@ -916,6 +940,7 @@ impl DecoderSpec {
             video_nl_high_pass_f: video_nl_high_pass_f.map(store_complex_filter),
             video_nldeemp_enabled: request.video_nldeemp_enabled,
             video_subdeemp_enabled,
+            adaptive_subdeemp,
             video_sub_deemphasis_deviation,
             video_fsc_notch: video_fsc_notch.map(store_sos_filter),
             video05_filter: store_complex_filter(video05_filter),

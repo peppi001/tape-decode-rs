@@ -121,6 +121,28 @@ tape-decode decode \
 
 The FIR response is computed at initialization and combined with the existing luma filter. It does not modify the RF or dedicated sync filter. The enabled mode is experimental: assess image quality, timing, clipping and chroma alignment on representative captures. No built-in coefficients or profiles have been changed.
 
+## Experimental adaptive sub-deemphasis
+
+`--adaptive-subdeemp` optionally refines the existing sub-deemphasis output, independently of `--luma-fir-eq`. It requires a profile with sub-deemphasis enabled (e.g. PAL_VHS_LP), or explicit `--subdeemp`. It does not work with raw TBC export. Without the new switch, the original sub-deemphasis algorithm and all profiles are unchanged. Strength zero is also an exact bypass.
+
+The refinement uses local residual RMS, an expanded edge detector, short-lag correlation to protect periodic detail, and a local RF-envelope confidence gate. It attenuates only the retained high-frequency component, with a bounded correction toward the local mean. These are conservative heuristics, not a guaranteed separation of noise and fine detail. No additional FFT is required, but the optional mode performs extra local statistics and can slow decoding. No default profile is changed.
+
+Optional tuning object inside `decoder_params.nonlinear`:
+
+```json
+"adaptive_subdeemp": {
+  "strength": 0.45,
+  "window_us": 1.25,
+  "noise_floor_ire": 0.30,
+  "noise_ceiling_ire": 5.0,
+  "edge_threshold_ire": 6.0,
+  "coherence_threshold": 0.75,
+  "max_correction_ire": 2.5
+}
+```
+
+All fields are optional; the example gives the defaults. Ranges: strength 0–1, window_us 0.5–2 (half-window), noise_floor_ire 0.05–3, noise_ceiling_ire 1–15 and greater than twice the floor, edge_threshold_ire 2–20, coherence_threshold 0.50–0.95, max_correction_ire 0.1–8. Parameters are read only for an explicitly enabled stage. The RF and dedicated sync filter are unchanged, but indirect timing/level/chroma differences are possible when the stage is active. Verify quality and speed on representative captures.
+
 ## Using in your project
 
 The tape-decode crate hosting the main decoder can be used as a library in your Rust project. You can also use a `cdylib` to call the decoder from other languages.

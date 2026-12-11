@@ -280,6 +280,55 @@ pub struct NonlinearParams {
     pub bandpass_order: usize,
     pub amp_lpf_freq: f64,
     pub use_sub_deemphasis: bool,
+    /// Optional tuning, used only with explicit adaptive sub-deemphasis opt-in.
+    #[serde(default)]
+    pub adaptive_subdeemp: Option<AdaptiveSubdeempParams>,
+}
+
+/// Experimental additional attenuation of the retained high-frequency
+/// component in locally flat, noisy regions.
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AdaptiveSubdeempParams {
+    pub strength: f32,
+    /// Half-window duration for local statistics, in microseconds.
+    pub window_us: f64,
+    pub noise_floor_ire: f32,
+    pub noise_ceiling_ire: f32,
+    pub edge_threshold_ire: f32,
+    pub coherence_threshold: f32,
+    pub max_correction_ire: f32,
+}
+
+impl Default for AdaptiveSubdeempParams {
+    fn default() -> Self {
+        Self {
+            strength: 0.45,
+            window_us: 1.25,
+            noise_floor_ire: 0.30,
+            noise_ceiling_ire: 5.0,
+            edge_threshold_ire: 6.0,
+            coherence_threshold: 0.75,
+            max_correction_ire: 2.5,
+        }
+    }
+}
+
+impl AdaptiveSubdeempParams {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if !(0.0..=1.0).contains(&self.strength)
+            || !(0.5..=2.0).contains(&self.window_us)
+            || !(0.05..=3.0).contains(&self.noise_floor_ire)
+            || !(1.0..=15.0).contains(&self.noise_ceiling_ire)
+            || self.noise_ceiling_ire <= 2.0 * self.noise_floor_ire
+            || !(2.0..=20.0).contains(&self.edge_threshold_ire)
+            || !(0.50..=0.95).contains(&self.coherence_threshold)
+            || !(0.1..=8.0).contains(&self.max_correction_ire)
+        {
+            bail!("Invalid adaptive_subdeemp settings: see README for allowed ranges");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
