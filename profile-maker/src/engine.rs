@@ -37,7 +37,7 @@ pub fn sample_count(input:&str,format:&str)->Result<Option<u64>>{
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub enum Mode{Load,Preview,Optimize}
-pub enum Event{Profile(String),Reference(Frame),Candidate(Frame,String,String),Status(String),Done(std::result::Result<(),String>)}
+pub enum Event{Profile(String),Reference(Frame),Candidate(Frame,String,String),Status(String),Summary(String),Done(std::result::Result<(),String>)}
 pub struct Frame{pub width:usize,pub height:usize,pub rgb:Option<RgbFrame>,pub gray:Vec<u8>,pub color_error:Option<String>}
 pub struct RgbFrame{pub width:usize,pub height:usize,pub pixels:Vec<u8>}
 struct Decoded{g:Geometry,levels:Levels,fields:Vec<Value>,y:PathBuf,c:PathBuf}
@@ -202,7 +202,7 @@ fn frame(cfg:&Config,d:&Decoded,index:usize,cancel:&AtomicBool)->Result<Frame>{
     Ok(Frame{width:g.x1-g.x0,height:bottom-top,rgb,gray,color_error})
 }
 #[derive(Clone)]
-struct Edge{r:usize,x:usize,sign:f64,lo:f64,hi:f64}
+struct Edge{r:usize,x:usize,sign:f64,lo:f64,hi:f64,slope:f64,midpoint:f64}
 fn avg(row:&[u16],a:usize,b:usize)->f64{row[a..b].iter().map(|&v|v as f64).sum::<f64>()/(b-a) as f64}
 fn edges(d:&Decoded,i:usize)->Result<Vec<Edge>>{
     let g=d.g;let data=read_field(&d.y,g.samples(),i)?;let (top,bottom)=g.bounds();let mut out=Vec::new();
@@ -217,7 +217,17 @@ fn edges(d:&Decoded,i:usize)->Result<Vec<Edge>>{
                 // Require a coherent edge across adjacent lines, not isolated noise.
                 let next=&data[(r+1)*g.width..(r+2)*g.width];
                 if (avg(next,x+18,x+28)-avg(next,x-28,x-18))*diff.signum()>diff.abs()*0.55{
-                    out.push(Edge{r,x,sign:diff.signum(),lo,hi});x+=32;continue
+                    // Align the reference edge to its half-height crossing.
+                    // Freeze the location for every candidate, so a shift
+                    // cannot masquerade as a ringing improvement.
+                    let mid=(lo+hi)*0.5;
+                    let center=(x-4..=x+4).min_by(|&a,&b|
+                        (row[a] as f64-mid).abs().total_cmp(&(row[b] as f64-mid).abs())).unwrap();
+                    let slope=(row[center+2] as f64-row[center-2] as f64)*diff.signum()/diff.abs();
+                    if center>=g.x0+32&&center+32<g.x1&&slope>0.20{
+                        out.push(Edge{r,x:center,sign:diff.signum(),lo,hi,slope,midpoint:(row[center] as f64-mid)/diff.abs()});
+                        x+=32;continue
+                    }
                 }
             }x+=2;
         }
@@ -235,7 +245,10 @@ fn score(d:&Decoded,i:usize,edges:&[Edge])->Result<f64>{
         let slope=(row[x+2] as f64-row[x-2] as f64)*e.sign/span;
         let midpoint=(row[x] as f64-(e.lo+e.hi)*0.5)/span;
         let plateau=((avg(row,x-28,x-18)-e.lo)/span).powi(2)+((avg(row,x+18,x+28)-e.hi)/span).powi(2);
-        sum+=ring/26.0+0.12*(0.6-slope).max(0.0).powi(2)+0.04*midpoint.powi(2)+0.5*plateau;
+        // Penalize loss of the actual reference slope and displacement
+        // from the original crossing, rather than demanding arbitrary sharpening.
+        sum+=ring/26.0+0.30*(e.slope*0.98-slope).max(0.0).powi(2)
+            +0.10*(midpoint-e.midpoint).powi(2)+0.5*plateau;
     }
     Ok(sum/edges.len().max(1) as f64)
 }
@@ -251,6 +264,56 @@ fn candidate(base:&Value,rate:f64,delay:usize,even:f64,odd:f64)->Result<Value>{
 fn without_fir(mut p:Value)->Value{
     if let Some(a)=p.pointer_mut("/decoder_params/video_custom_luma_filters").and_then(Value::as_array_mut){a.retain(|v|v["kind"]!="Fir");}p
 }
+// Add a unity-DC even/odd basis to the current best FIR. The
+// coefficients accumulate across delays: this is not a three-tap
+// replacement search. Preserve the reference rate of imported FIRs.
+fn perturb(profile:&Value,rate:f64,us:f64,even:f64,odd:f64)->Result<Option<Value>>{
+    let existing=profile.pointer("/decoder_params/video_custom_luma_filters")
+        .and_then(Value::as_array).and_then(|a|a.iter().find(|f|f["kind"]=="Fir"));
+    let (reference,anchor,taps)=if let Some(f)=existing{
+        let r=f["sample_rate_hz"].as_f64().context("Missing FIR reference rate")?;
+        let a=f["anchor"].as_u64().context("Missing FIR anchor")? as usize;
+        let t=f["taps"].as_array().context("Missing FIR taps")?.iter()
+            .map(|v|v.as_f64().context("Invalid FIR tap")).collect::<Result<Vec<_>>>()?;
+        if t.is_empty()||t.len()>129||a>=t.len()||!r.is_finite()||r<=0.0{bail!("Invalid existing FIR")}
+        (r,a,t)
+    }else{(rate*1e6,0,vec![1.0])};
+    let d=(us*reference/1e6).round().clamp(1.0,64.0) as usize;
+    let left=anchor.max(d);let right=(taps.len()-1-anchor).max(d);
+    if left+right+1>129{return Ok(None)}
+    let mut result=vec![0.0;left+right+1];
+    let start=left-anchor;
+    result[start..start+taps.len()].copy_from_slice(&taps);
+    result[left-d]+=even-odd;result[left]-=2.0*even;result[left+d]+=even+odd;
+    let dc=result.iter().sum::<f64>();result[left]+=1.0-dc;
+    // Keep correction energy bounded. The decoder also validates L1 <= 4.
+    let correction=result.iter().enumerate().map(|(i,&v)|(v-if i==left{1.0}else{0.0}).abs()).sum::<f64>();
+    if correction>1.0||result.iter().map(|v|v.abs()).sum::<f64>()>4.0{return Ok(None)}
+    let mut p=without_fir(profile.clone());
+    let dp=p.get_mut("decoder_params").and_then(Value::as_object_mut).context("Missing decoder_params")?;
+    let a=dp.entry("video_custom_luma_filters").or_insert(json!([]));
+    if a.is_null(){*a=json!([])}
+    a.as_array_mut().context("Invalid custom filter list")?.push(json!({"kind":"Fir","sample_rate_hz":reference,"anchor":left,"taps":result}));
+    Ok(Some(p))
+}
+fn y_difference(a:&Decoded,b:&Decoded,index:usize)->Result<String>{
+    let x=read_field(&a.y,a.g.samples(),index)?;let y=read_field(&b.y,b.g.samples(),index)?;
+    let (top,bottom)=a.g.bounds();let mut changed=0usize;let mut total=0usize;let mut sum=0u64;let mut max=0u16;
+    for r in top..bottom{for i in a.g.x0..a.g.x1{
+        let j=r*a.g.width+i;let diff=x[j].abs_diff(y[j]);
+        total+=1;changed+=usize::from(diff!=0);sum+=diff as u64;max=max.max(diff);
+    }}
+    let ire=100.0/(a.levels.white-a.levels.black);
+    Ok(format!("Y change: {:.2}% samples, mean {:.3} IRE, peak {:.3} IRE",
+        100.0*changed as f64/total.max(1) as f64, sum as f64/total.max(1) as f64*ire,max as f64*ire))
+}
+fn ratio(v:f64,base:f64)->f64{v/base.max(1e-12)}
+fn accepted(train:f64,valid:f64,base_train:f64,base_valid:f64,best:f64)->bool{
+    // Permit a balanced tradeoff relative to the previous best, but never
+    // accept a candidate that fails to improve either original field.
+    let a=ratio(train,base_train);let b=ratio(valid,base_valid);
+    a<0.999&&b<0.999&&(a+b)*0.5<best-0.0005
+}
 pub fn run(cfg:Config,mode:Mode,cancel:&AtomicBool,tx:&Sender<Event>,ctx:&eframe::egui::Context)->Result<()>{
     let tmp=tempfile::tempdir()?;let dir=tmp.path();
     if mode==Mode::Load{let p=load(&cfg,dir,cancel)?;send(tx,ctx,Event::Profile(serde_json::to_string_pretty(&p)?));return Ok(())}
@@ -265,33 +328,72 @@ pub fn run(cfg:Config,mode:Mode,cancel:&AtomicBool,tx:&Sender<Event>,ctx:&eframe
     if !compatible(&reference,&initial){bail!("Candidate field positions differ from reference; A/B comparison rejected")}
     send(tx,ctx,Event::Candidate(frame(&cfg,&initial,index,cancel)?,String::new(),"Initial profile".into()));
     if mode==Mode::Preview{return Ok(())}
-    // Reference edge locations stay fixed. Search on one field and validate
-    // on a separate same-parity field. Never accept a worse validation score.
-    let train=index.saturating_sub(2);let valid=index+2;
-    let e1=edges(&initial,train)?;let e2=edges(&initial,valid)?;
-    if e1.len()<20||e2.len()<20{bail!("Too few reliable edges for automatic optimization")}
-    let start1=score(&initial,train,&e1)?;let start2=score(&initial,valid,&e2)?;
-    let mut best=start1;let mut best_valid=start2;
-    let base=without_fir(cfg.profile.clone());
-    let mut candidates=vec![base.clone()];
-    for us in [0.12,0.25,0.45,0.7]{
-        let d=(us*cfg.rate).round().clamp(1.0,64.0) as usize;
-        for (even,odd) in [(-0.035,0.0),(0.035,0.0),(0.0,-0.05),(0.0,0.05),(-0.025,-0.05),(-0.025,0.05)]{
-            candidates.push(candidate(&base,cfg.rate,d,even,odd)?);
+    // Include the displayed field in training; use two surrounding
+    // same-parity fields for validation, with frozen reference edges.
+    let train=index;
+    let v1=index.saturating_sub(2);let v2=index+2;
+    let e1=edges(&initial,train)?;let ev1=edges(&initial,v1)?;let ev2=edges(&initial,v2)?;
+    if e1.len()<20||ev1.len()+ev2.len()<40{
+        send(tx,ctx,Event::Summary(format!("No FIR change: insufficient reliable edges (preview {}, validation {}). Choose a segment with strong contours.",e1.len(),ev1.len()+ev2.len())));
+        return Ok(())
+    }
+    let measure=|d:&Decoded|->Result<(f64,f64)>{
+        let a=score(d,train,&e1)?;
+        let b=(score(d,v1,&ev1)?*ev1.len() as f64+score(d,v2,&ev2)?*ev2.len() as f64)/(ev1.len()+ev2.len()) as f64;
+        Ok((a,b))
+    };
+    let (start1,start2)=measure(&initial)?;
+    if start1<=1e-12||start2<=1e-12{
+        send(tx,ctx,Event::Summary("No FIR change: reference edge error is already negligible.".into()));return Ok(())
+    }
+    let mut best=1.0;let mut best_train=1.0;let mut best_valid=1.0;
+    let mut best_profile=cfg.profile.clone();
+    let mut tested=0usize;let mut rejected_sync=0usize;let mut improved=0usize;
+    let mut best_measured:Option<(f64,f64)>=None;
+    let mut last_diff=String::new();
+    // Try removing an imported FIR, then accumulate corrections around
+    // the best profile over a coarse and fine coordinate search.
+    // 1 + 6*8 + 4*4 = at most 65 native decode trials.
+    let stages=[(0.12,0.07),(0.25,0.07),(0.45,0.07),(0.70,0.07),(0.95,0.055),(1.2,0.04),
+        (0.12,0.025),(0.25,0.025),(0.45,0.025),(0.70,0.025)];
+    let mut plans:Vec<(f64,f64,f64)>=vec![(0.0,0.0,0.0)];
+    for (i,(delay,step)) in stages.into_iter().enumerate(){
+        for (even,odd) in [(-1.0,0.0),(1.0,0.0),(0.0,-1.0),(0.0,1.0),(-0.5,-1.0),(-0.5,1.0),(0.5,-1.0),(0.5,1.0)].into_iter().take(if i<6{8}else{4}){
+            plans.push((delay,step*even,step*odd));
         }
     }
-    let total=candidates.len();
-    for (i,p) in candidates.into_iter().enumerate(){
+    let total=plans.len();
+    let mut stage_seed=best_profile.clone();let mut prev_delay=-1.0;let mut prev_step_group=0usize;
+    for (i,(delay,even,odd)) in plans.into_iter().enumerate(){
         check(cancel)?;
-        send(tx,ctx,Event::Status(format!("FIR trial {}/{}",i+1,total)));
+        let group=if i==0{0}else if i<=48{1}else{2};
+        if delay!=prev_delay||group!=prev_step_group{stage_seed=best_profile.clone();prev_delay=delay;prev_step_group=group;}
+        let p=if i==0{without_fir(cfg.profile.clone())}else{
+            match perturb(&stage_seed,cfg.rate,delay,even,odd)?{Some(p)=>p,None=>continue}
+        };
+        if p==cfg.profile||p==best_profile{continue}
+        send(tx,ctx,Event::Status(format!("FIR trial {}/{} | tested {} | accepted {} | alignment rejects {} | best edge error {:.2}% / {:.2}%",
+            i+1,total,tested,improved,rejected_sync,100.0*best_train,100.0*best_valid)));
         let trial=decode(&cfg,&p,dir,&input,&format,"trial",cancel)?;
-        if !compatible(&initial,&trial){continue}
-        let s1=score(&trial,train,&e1)?;let s2=score(&trial,valid,&e2)?;
-        if s1<best*0.995&&s2<=best_valid&&s2<start2*0.995{
-            best=s1;best_valid=s2;
-            send(tx,ctx,Event::Candidate(frame(&cfg,&trial,index,cancel)?,serde_json::to_string_pretty(&p)?,format!("Edge score: {:.2}% / validation {:.2}% of initial",100.0*best/start1.max(1e-12),100.0*best_valid/start2.max(1e-12))));
+        tested+=1;
+        if !compatible(&initial,&trial){rejected_sync+=1;continue}
+        let (s1,s2)=measure(&trial)?;
+        let (r1,r2)=(ratio(s1,start1),ratio(s2,start2));
+        if best_measured.is_none_or(|(a,b)|r1+r2<a+b){best_measured=Some((r1,r2));}
+        if accepted(s1,s2,start1,start2,best){
+            best=(r1+r2)*0.5;best_train=r1;best_valid=r2;best_profile=p.clone();improved+=1;
+            last_diff=y_difference(&initial,&trial,index)?;
+            let info=format!("Accepted {} | edge improvement {:.2}% / validation {:.2}% | {}",improved,100.0*(1.0-r1),100.0*(1.0-r2),last_diff);
+            send(tx,ctx,Event::Candidate(frame(&cfg,&trial,index,cancel)?,serde_json::to_string_pretty(&p)?,info));
         }
     }
+    let summary=if improved==0{
+        let detail=best_measured.map(|(a,b)|format!(" Best measured edge error {:.2}% / validation {:.2}% of input.",100.0*a,100.0*b)).unwrap_or_else(||" No aligned candidates could be measured.".into());
+        format!("No FIR change: {} tested, {} alignment rejects, 0 accepted. Original profile retained.{}",tested,rejected_sync,detail)
+    }else{
+        format!("FIR complete: {} tested, {} accepted, {} alignment rejects. Edge improvement {:.2}% / validation {:.2}%. {}",tested,improved,rejected_sync,100.0*(1.0-best_train),100.0*(1.0-best_valid),last_diff)
+    };
+    send(tx,ctx,Event::Summary(summary));
     Ok(())
 }
 #[cfg(test)]
@@ -319,6 +421,25 @@ mod tests{
     #[test]fn ppm_preserves_first_pixel_whitespace(){
         let mut p=b"P6\n# test\n2 1\n255\n".to_vec();p.extend([10,32,255,1,2,3]);
         let rgb=ppm(&p).unwrap();assert_eq!((rgb.width,rgb.height),(2,1));assert_eq!(rgb.pixels,[10,32,255,1,2,3]);
+    }
+    #[test]fn accumulates_multiple_physical_delays(){
+        let base=json!({"decoder_params":{"video_custom_luma_filters":null}});
+        let a=perturb(&base,40.0,0.12,-0.05,0.03).unwrap().unwrap();
+        let b=perturb(&a,40.0,0.7,0.02,-0.04).unwrap().unwrap();
+        let f=&b["decoder_params"]["video_custom_luma_filters"][0];
+        let taps=f["taps"].as_array().unwrap();let center=f["anchor"].as_u64().unwrap() as usize;
+        assert_eq!(center,28);
+        assert!(taps[center-5].as_f64().unwrap().abs()>0.01);
+        assert!(taps[center+28].as_f64().unwrap().abs()>0.01);
+        assert!((taps.iter().map(|v|v.as_f64().unwrap()).sum::<f64>()-1.0).abs()<1e-12);
+        let c=perturb(&b,17.8977273,0.25,0.02,0.0).unwrap().unwrap();
+        assert_eq!(c["decoder_params"]["video_custom_luma_filters"][0]["sample_rate_hz"],40000000.0);
+    }
+    #[test]fn acceptance_requires_both_baselines_to_improve(){
+        assert!(!accepted(0.8,1.01,1.0,1.0,1.0));
+        assert!(!accepted(1.0,0.8,1.0,1.0,1.0));
+        assert!(accepted(0.8,0.9,1.0,1.0,1.0));
+        assert!(!accepted(0.8,0.9,1.0,1.0,0.84));
     }
     #[test]fn candidate_unity_dc(){
         let p=candidate(&json!({"decoder_params":{"video_custom_luma_filters":null}}),40.0,28,-0.025,0.05).unwrap();

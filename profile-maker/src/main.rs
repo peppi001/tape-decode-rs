@@ -21,7 +21,7 @@ impl Geometry {
 struct App {
     cfg: Config, json: String, status: String, rx: Option<mpsc::Receiver<Event>>,
     cancel: Arc<AtomicBool>, original: Option<Frame>, current: Option<Frame>,
-    tex_a: Option<egui::TextureHandle>, tex_b: Option<egui::TextureHandle>,
+    tex_a: Option<egui::TextureHandle>, tex_b: Option<egui::TextureHandle>, tex_diff:Option<egui::TextureHandle>,
     color: bool, zoom: f32, best: String, fit: bool,
     split:f32,view:u8, timeline_key:(String,String),samples:Option<u64>,timeline_error:String,
     shown_start:Option<f64>, pending_seek:bool, color_error:String, duration_override:f64,
@@ -30,7 +30,7 @@ impl Default for App {
     fn default() -> Self {
         Self {cfg: Config::default(), json:String::new(), status:"Select an RF capture and load a base profile.".into(),
             rx:None, cancel:Arc::new(AtomicBool::new(false)), original:None,current:None,
-            tex_a:None,tex_b:None,color:true,zoom:1.0,best:String::new(),fit:true,
+            tex_a:None,tex_b:None,tex_diff:None,color:true,zoom:1.0,best:String::new(),fit:true,
             split:0.5,view:0,timeline_key:(String::new(),String::new()),samples:None,timeline_error:String::new(),
             shown_start:None,pending_seek:false,color_error:String::new(),duration_override:0.0}
     }
@@ -46,7 +46,7 @@ impl App {
         }
         if mode!=engine::Mode::Load{
             cfg.export_color=self.color;
-            self.original=None;self.current=None;self.tex_a=None;self.tex_b=None;
+            self.original=None;self.current=None;self.tex_a=None;self.tex_b=None;self.tex_diff=None;
             self.color_error.clear();self.shown_start=Some(cfg.start);
         }
         let (tx,rx)=mpsc::channel();
@@ -84,6 +84,12 @@ impl App {
         };
         self.tex_a=self.original.as_ref().map(|f|texture("reference",f));
         self.tex_b=self.current.as_ref().map(|f|texture("candidate",f));
+        self.tex_diff=match (&self.original,&self.current){
+            (Some(a),Some(b)) if a.width==b.width&&a.height==b.height=>{
+                let pixels:Vec<u8>=a.gray.iter().zip(&b.gray).map(|(&x,&y)|x.abs_diff(y).saturating_mul(8)).collect();
+                Some(ctx.load_texture("Y difference x8",egui::ColorImage::from_rgb([a.width,a.height],&pixels),egui::TextureOptions::NEAREST))
+            },_=>None,
+        };
     }
 }
 fn timecode(t:f64)->String{
@@ -106,7 +112,8 @@ impl eframe::App for App {
                     Event::Reference(f)=>{self.original=Some(f);refresh=true;}
                     Event::Candidate(f,s,info)=>{self.current=Some(f);self.best=info;if !s.is_empty(){self.json=s;}refresh=true;}
                     Event::Status(s)=>self.status=s,
-                    Event::Done(r)=>{self.status=match r{Ok(())=>"Finished".into(),Err(e)=>e};done=true;}
+                    Event::Summary(s)=>{self.status=s.clone();self.best=s;}
+                    Event::Done(r)=>{self.status=match r{Ok(()) if self.status.starts_with("FIR complete:")||self.status.starts_with("No FIR change:")=>self.status.clone(),Ok(())=>"Finished".into(),Err(e)=>e};done=true;}
                 }
             }
         }
@@ -115,7 +122,7 @@ impl eframe::App for App {
         let busy=self.rx.is_some();
         let mut seek=false;
         egui::TopBottomPanel::top("inputs").show(ctx,|ui|{
-            ui.heading("Tape Decode Profile Maker 0.1.0-alpha.3");
+            ui.heading("Tape Decode Profile Maker 0.1.0-alpha.4");
             ui.add_enabled_ui(!busy,|ui|{
                 file_row(ui,"Decoder",&mut self.cfg.decoder);
                 file_row(ui,"RF capture",&mut self.cfg.input);
@@ -186,10 +193,11 @@ impl eframe::App for App {
                 ui.selectable_value(&mut self.view,0,"Split");
                 ui.selectable_value(&mut self.view,1,"Reference");
                 ui.selectable_value(&mut self.view,2,"Candidate");
+                ui.selectable_value(&mut self.view,3,"Y Difference ×8");
                 ui.checkbox(&mut self.fit,"Fit");
                 ui.add(egui::Slider::new(&mut self.zoom,0.5..=3.0).text("Zoom"));
-                ui.label(&self.best);
             });
+            if !self.best.is_empty()&&self.best!=self.status{ui.label(&self.best);}
             if self.view==0{ui.add(egui::Slider::new(&mut self.split,0.0..=1.0).text("Reference / candidate"));}
             ui.label(&self.status);
             if let Some(t)=self.shown_start{ui.label(format!("Preview excerpt starts at {}",timecode(t)));}
@@ -211,7 +219,7 @@ impl eframe::App for App {
             egui::ScrollArea::both().drag_to_scroll(self.view!=0).show(ui,|ui|{
                 if let (Some(a),Some(b))=(&self.tex_a,&self.tex_b){
                     let color=self.color&&self.original.as_ref().is_some_and(|f|f.rgb.is_some())&&self.current.as_ref().is_some_and(|f|f.rgb.is_some())&&self.color_error.is_empty();
-                    let aspect=if color{4.0/3.0}else{a.size_vec2().x/(a.size_vec2().y*2.0)};
+                    let aspect=if self.view==3{self.tex_diff.as_ref().map(|d|d.size_vec2().x/(d.size_vec2().y*2.0)).unwrap_or(4.0/3.0)}else if color{4.0/3.0}else{a.size_vec2().x/(a.size_vec2().y*2.0)};
                     let width=if self.fit{available.x.min(available.y*aspect).max(80.0)}else{a.size_vec2().x*self.zoom};
                     let size=egui::vec2(width,width/aspect);
                     ui.horizontal(|ui|{ui.label("Reference");ui.add_space((width-150.0).max(0.0));ui.label("Candidate");});
@@ -224,6 +232,8 @@ impl eframe::App for App {
                         let left=egui::Rect::from_min_max(rect.min,egui::pos2(x,rect.bottom()));
                         ui.painter().with_clip_rect(left.intersect(ui.clip_rect())).image(a.id(),rect,uv,egui::Color32::WHITE);
                         ui.painter().line_segment([egui::pos2(x,rect.top()),egui::pos2(x,rect.bottom())],egui::Stroke::new(1.5,egui::Color32::WHITE));
+                    }else if self.view==3{
+                        if let Some(d)=&self.tex_diff{ui.painter().image(d.id(),rect,uv,egui::Color32::WHITE);}
                     }else{
                         ui.painter().image(if self.view==1{a.id()}else{b.id()},rect,uv,egui::Color32::WHITE);
                     }
