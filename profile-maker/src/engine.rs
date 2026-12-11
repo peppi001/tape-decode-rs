@@ -6,18 +6,40 @@ use crate::{Geometry,System,preview_color::{self,Levels}};
 pub struct Config{
     pub decoder:String,pub input:String,pub base:String,pub base_file:String,pub rate:f64,
     pub start:f64,pub duration:f64,pub format:String,pub legacy:bool,pub crosshatch:bool,pub profile:Value,
+    pub exporter:String,pub ffmpeg:String,pub export_args:String,pub export_color:bool,
 }
 impl Default for Config{
     fn default()->Self{
         let exe=std::env::current_exe().ok().and_then(|p|p.parent().map(|p|p.join(if cfg!(windows){"tape-decode.exe"}else{"tape-decode"})));
         let decoder=exe.filter(|p|p.is_file()).map(|p|p.to_string_lossy().into_owned()).unwrap_or_else(||"tape-decode".into());
-        Self{decoder,input:String::new(),base:"PAL_VHS_LP".into(),base_file:String::new(),rate:40.0,start:0.0,duration:0.6,format:"flac".into(),legacy:true,crosshatch:true,profile:Value::Null}
+        Self{decoder,input:String::new(),base:"PAL_VHS_LP".into(),base_file:String::new(),rate:40.0,start:0.0,duration:0.6,format:"flac".into(),legacy:true,crosshatch:true,profile:Value::Null,
+            exporter:tool_path("tbc-video-export"),ffmpeg:tool_path("ffmpeg"),export_args:String::new(),export_color:true}
     }
+}
+fn tool_path(name:&str)->String{
+    let filename=if cfg!(windows){format!("{name}.exe")}else{name.to_owned()};
+    std::env::current_exe().ok().and_then(|p|p.parent().map(|p|p.join(&filename))).filter(|p|p.is_file())
+        .map(|p|p.to_string_lossy().into_owned()).unwrap_or(filename)
+}
+fn raw_size(format:&str)->Result<u64>{
+    Ok(match format{"u8"|"s8"=>1,"s16le"|"u16le"=>2,"f32le"=>4,_=>bail!("Unknown raw format")})
+}
+// FLAC STREAMINFO stores a 36-bit total sample count independently of its
+// nominal audio clock, which often is only a placeholder on RF captures.
+pub fn sample_count(input:&str,format:&str)->Result<Option<u64>>{
+    let mut file=File::open(input)?;
+    if format!="flac"{return Ok(Some(file.metadata()?.len()/raw_size(format)?))}
+    let mut header=[0u8;42];file.read_exact(&mut header)?;
+    if &header[..4]!=b"fLaC"||header[4]&127!=0||header[5..8]!=[0,0,34]{bail!("Missing FLAC STREAMINFO")}
+    let packed=u64::from_be_bytes(header[18..26].try_into().unwrap());
+    let count=packed&0xF_FFFF_FFFF;
+    Ok((count!=0).then_some(count))
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
 pub enum Mode{Load,Preview,Optimize}
 pub enum Event{Profile(String),Reference(Frame),Candidate(Frame,String,String),Status(String),Done(std::result::Result<(),String>)}
-pub struct Frame{pub width:usize,pub height:usize,pub rgb:Option<Vec<u8>>,pub gray:Vec<u8>}
+pub struct Frame{pub width:usize,pub height:usize,pub rgb:Option<RgbFrame>,pub gray:Vec<u8>,pub color_error:Option<String>}
+pub struct RgbFrame{pub width:usize,pub height:usize,pub pixels:Vec<u8>}
 struct Decoded{g:Geometry,levels:Levels,fields:Vec<Value>,y:PathBuf,c:PathBuf}
 fn check(cancel:&AtomicBool)->Result<()>{if cancel.load(Ordering::Relaxed){bail!("Cancelled; last accepted profile retained")}Ok(())}
 fn launch(cmd:&mut Command,log:&Path,cancel:&AtomicBool)->Result<()>{
@@ -114,13 +136,66 @@ fn compatible(a:&Decoded,b:&Decoded)->bool{
     a.g.width==b.g.width&&a.g.height==b.g.height&&a.g.x0==b.g.x0&&a.g.x1==b.g.x1&&a.fields.len()==b.fields.len()&&
     a.fields.iter().zip(&b.fields).all(|(x,y)|x["isFirstField"]==y["isFirstField"]&&x["isDuplicateField"]==y["isDuplicateField"]&&match(x["fileLoc"].as_f64(),y["fileLoc"].as_f64()){(Some(x),Some(y))=>(x-y).abs()<4.0,_=>false})
 }
-fn frame(d:&Decoded,index:usize)->Result<Frame>{
-    let g=d.g;let y=read_field(&d.y,g.samples(),index)?;let c=read_field(&d.c,g.samples(),index)?;
+fn ppm(bytes:&[u8])->Result<RgbFrame>{
+    // FFmpeg P6 PPM header; consume exactly one separator after maxval,
+    // never discard binary pixels that happen to be whitespace.
+    let mut i=0;
+    let mut token=||->Result<&[u8]>{
+        loop{
+            while i<bytes.len()&&bytes[i].is_ascii_whitespace(){i+=1;}
+            if bytes.get(i)!=Some(&b'#'){break}
+            while i<bytes.len()&&bytes[i]!=b'\n'{i+=1;}
+        }
+        let start=i;
+        while i<bytes.len()&&!bytes[i].is_ascii_whitespace(){i+=1;}
+        if start==i{bail!("Incomplete PPM header")}
+        Ok(&bytes[start..i])
+    };
+    if token()?!=b"P6"{bail!("Expected binary RGB PPM")}
+    let width:usize=std::str::from_utf8(token()?)?.parse()?;
+    let height:usize=std::str::from_utf8(token()?)?.parse()?;
+    if token()?!=b"255"||width==0||height==0||width>4096||height>4096{bail!("Unsupported RGB image geometry")}
+    if !bytes.get(i).is_some_and(|b|b.is_ascii_whitespace()){bail!("Missing PPM delimiter")}
+    if bytes.get(i..i+2)==Some(b"\r\n"){i+=2;}else{i+=1;}
+    if bytes.len()-i!=width*height*3{bail!("Incorrect PPM pixel count")}
+    Ok(RgbFrame{width,height,pixels:bytes[i..].to_vec()})
+}
+fn export_rgb(cfg:&Config,d:&Decoded,index:usize,cancel:&AtomicBool)->Result<RgbFrame>{
+    let dir=d.y.parent().context("Missing TBC parent")?;
+    let stem=d.y.file_stem().context("Missing TBC name")?.to_string_lossy();
+    let video=dir.join(format!("{stem}-preview.mkv"));
+    let image=dir.join(format!("{stem}-preview.ppm"));
+    // Export the entire short excerpt so temporal color decoding gets
+    // context on both sides. Use the same exporter/settings as final export.
+    let mut cmd=Command::new(&cfg.exporter);
+    cmd.arg("--overwrite").arg("--no-progress");
+    // One argument per line, so paths with spaces require no shell quoting.
+    for arg in cfg.export_args.lines().map(str::trim).filter(|s|!s.is_empty()){cmd.arg(arg);}
+    cmd.arg(&d.y).arg(&video);
+    launch(&mut cmd,&dir.join(format!("{stem}-export.log")),cancel).context("Final color export failed (check tbc-video-export and its dependencies)")?;
+    if !video.is_file(){bail!("Expected MKV output from tbc-video-export; use an MKV export profile")}
+    // Pair first/second fields, accounting for an initial orphan second field.
+    let offset=usize::from(d.fields.first().and_then(|v|v["isFirstField"].as_bool())==Some(false));
+    let frame_index=index.saturating_sub(offset)/2;
+    let mut ff=Command::new(&cfg.ffmpeg);
+    ff.args(["-hide_banner","-loglevel","error","-y","-i"]).arg(&video)
+        .arg("-vf").arg(format!("select=eq(n\\,{frame_index})"))
+        .args(["-frames:v","1","-an","-c:v","ppm","-pix_fmt","rgb24","-f","image2","-update","1"]).arg(&image);
+    launch(&mut ff,&dir.join(format!("{stem}-rgb.log")),cancel).context("FFmpeg RGB preview failed")?;
+    ppm(&fs::read(image)?)
+}
+fn frame(cfg:&Config,d:&Decoded,index:usize,cancel:&AtomicBool)->Result<Frame>{
+    let g=d.g;let y=read_field(&d.y,g.samples(),index)?;
     let (top,bottom)=g.bounds();let mut active=Vec::new();for r in top..bottom{active.extend_from_slice(&y[r*g.width+g.x0..r*g.width+g.x1]);}
     let mut gray=Vec::with_capacity(active.len()*3);
     for &v in &active{let u=((v as f64-d.levels.black)/(d.levels.white-d.levels.black)*255.0).round().clamp(0.0,255.0) as u8;gray.extend([u;3]);}
-    let rgb=preview_color::decode(&g,d.levels,&c,&active,&active).map(|p|p.original_rgb);
-    Ok(Frame{width:g.x1-g.x0,height:bottom-top,rgb,gray})
+    let (rgb,color_error)=if cfg.export_color{
+        match export_rgb(cfg,d,index,cancel){
+            Ok(rgb)=>(Some(rgb),None),
+            Err(e)=>{check(cancel)?;(None,Some(format!("{e:#}")))}
+        }
+    }else{(None,None)};
+    Ok(Frame{width:g.x1-g.x0,height:bottom-top,rgb,gray,color_error})
 }
 #[derive(Clone)]
 struct Edge{r:usize,x:usize,sign:f64,lo:f64,hi:f64}
@@ -181,10 +256,10 @@ pub fn run(cfg:Config,mode:Mode,cancel:&AtomicBool,tx:&Sender<Event>,ctx:&eframe
     send(tx,ctx,Event::Status("Decoding reference...".into()));
     let reference=decode(&cfg,&reference_profile,dir,&input,&format,"reference",cancel)?;
     let index=reference.fields.len()/2;
-    send(tx,ctx,Event::Reference(frame(&reference,index)?));
+    send(tx,ctx,Event::Reference(frame(&cfg,&reference,index,cancel)?));
     let initial=decode(&cfg,&cfg.profile,dir,&input,&format,"initial",cancel)?;
     if !compatible(&reference,&initial){bail!("Candidate field positions differ from reference; A/B comparison rejected")}
-    send(tx,ctx,Event::Candidate(frame(&initial,index)?,String::new(),"Initial profile".into()));
+    send(tx,ctx,Event::Candidate(frame(&cfg,&initial,index,cancel)?,String::new(),"Initial profile".into()));
     if mode==Mode::Preview{return Ok(())}
     // Reference edge locations stay fixed. Search on one field and validate
     // on a separate same-parity field. Never accept a worse validation score.
@@ -210,7 +285,7 @@ pub fn run(cfg:Config,mode:Mode,cancel:&AtomicBool,tx:&Sender<Event>,ctx:&eframe
         let s1=score(&trial,train,&e1)?;let s2=score(&trial,valid,&e2)?;
         if s1<best*0.995&&s2<=best_valid&&s2<start2*0.995{
             best=s1;best_valid=s2;
-            send(tx,ctx,Event::Candidate(frame(&trial,index)?,serde_json::to_string_pretty(&p)?,format!("Edge score: {:.2}% / validation {:.2}% of initial",100.0*best/start1.max(1e-12),100.0*best_valid/start2.max(1e-12))));
+            send(tx,ctx,Event::Candidate(frame(&cfg,&trial,index,cancel)?,serde_json::to_string_pretty(&p)?,format!("Edge score: {:.2}% / validation {:.2}% of initial",100.0*best/start1.max(1e-12),100.0*best_valid/start2.max(1e-12))));
         }
     }
     Ok(())
@@ -228,6 +303,18 @@ mod tests{
         assert_eq!(args(&cfg),["write-profile","--profile","PAL_VHS_LP","--overwrite","base profile.json"].map(str::to_owned).to_vec());
         cfg.base_file="custom profile.json".into();
         assert_eq!(args(&cfg),["write-profile","--profile-file","custom profile.json","--overwrite","base profile.json"].map(str::to_owned).to_vec());
+    }
+    #[test]fn flac_sample_count_uses_all_36_bits(){
+        let mut f=tempfile::NamedTempFile::new().unwrap();
+        let mut h=[0u8;42];h[..4].copy_from_slice(b"fLaC");h[7]=34;
+        let count=0x9_1234_5678u64;
+        h[18..26].copy_from_slice(&((48000u64<<44)|count).to_be_bytes());
+        f.write_all(&h).unwrap();f.flush().unwrap();
+        assert_eq!(sample_count(f.path().to_str().unwrap(),"flac").unwrap(),Some(count));
+    }
+    #[test]fn ppm_preserves_first_pixel_whitespace(){
+        let mut p=b"P6\n# test\n2 1\n255\n".to_vec();p.extend([10,32,255,1,2,3]);
+        let rgb=ppm(&p).unwrap();assert_eq!((rgb.width,rgb.height),(2,1));assert_eq!(rgb.pixels,[10,32,255,1,2,3]);
     }
     #[test]fn candidate_unity_dc(){
         let p=candidate(&json!({"decoder_params":{"video_custom_luma_filters":null}}),40.0,28,-0.025,0.05).unwrap();

@@ -23,12 +23,16 @@ struct App {
     cancel: Arc<AtomicBool>, original: Option<Frame>, current: Option<Frame>,
     tex_a: Option<egui::TextureHandle>, tex_b: Option<egui::TextureHandle>,
     color: bool, zoom: f32, best: String, fit: bool,
+    split:f32,view:u8, timeline_key:(String,String),samples:Option<u64>,timeline_error:String,
+    shown_start:Option<f64>, pending_seek:bool, color_error:String,
 }
 impl Default for App {
     fn default() -> Self {
         Self {cfg: Config::default(), json:String::new(), status:"Select an RF capture and load a base profile.".into(),
             rx:None, cancel:Arc::new(AtomicBool::new(false)), original:None,current:None,
-            tex_a:None,tex_b:None,color:true,zoom:1.0,best:String::new(),fit:true}
+            tex_a:None,tex_b:None,color:true,zoom:1.0,best:String::new(),fit:true,
+            split:0.5,view:0,timeline_key:(String::new(),String::new()),samples:None,timeline_error:String::new(),
+            shown_start:None,pending_seek:false,color_error:String::new()}
     }
 }
 impl App {
@@ -39,6 +43,11 @@ impl App {
             match serde_json::from_str(&self.json) {
                 Ok(p)=>cfg.profile=p, Err(e)=>{self.status=format!("Invalid profile JSON: {e}");return}
             }
+        }
+        if mode!=engine::Mode::Load{
+            cfg.export_color=self.color;
+            self.original=None;self.current=None;self.tex_a=None;self.tex_b=None;
+            self.color_error.clear();self.shown_start=Some(cfg.start);
         }
         let (tx,rx)=mpsc::channel();
         self.rx=Some(rx);
@@ -54,13 +63,25 @@ impl App {
         });
     }
     fn refresh(&mut self,ctx:&egui::Context){
+        let use_color=self.color&&match (&self.original,&self.current){
+            (Some(a),Some(b))=>match (&a.rgb,&b.rgb){(Some(a),Some(b))=>a.width==b.width&&a.height==b.height,_=>false},_=>false
+        };
+        self.color_error=if self.color{
+            self.original.as_ref().and_then(|f|f.color_error.clone()).or_else(||self.current.as_ref().and_then(|f|f.color_error.clone())).unwrap_or_default()
+        }else{String::new()};
         let texture=|name:&str,f:&Frame| {
-            let rgb=if self.color { f.rgb.as_ref().unwrap_or(&f.gray) }else{&f.gray};
-            ctx.load_texture(name,egui::ColorImage::from_rgb([f.width,f.height],rgb),egui::TextureOptions::LINEAR)
+            let (size,pixels)=if use_color{
+                let rgb=f.rgb.as_ref().unwrap();([rgb.width,rgb.height],&rgb.pixels)
+            }else{([f.width,f.height],&f.gray)};
+            ctx.load_texture(name,egui::ColorImage::from_rgb(size,pixels),egui::TextureOptions::LINEAR)
         };
         self.tex_a=self.original.as_ref().map(|f|texture("reference",f));
         self.tex_b=self.current.as_ref().map(|f|texture("candidate",f));
     }
+}
+fn timecode(t:f64)->String{
+    let ms=(t.max(0.0)*1000.0).round() as u64;
+    format!("{:02}:{:02}:{:02}.{:03}",ms/3_600_000,ms/60_000%60,ms/1000%60,ms%1000)
 }
 fn file_row(ui:&mut egui::Ui,label:&str,path:&mut String) {
     ui.horizontal(|ui|{
@@ -85,8 +106,9 @@ impl eframe::App for App {
         if done{self.rx=None;}
         if refresh{self.refresh(ctx);}
         let busy=self.rx.is_some();
+        let mut seek=false;
         egui::TopBottomPanel::top("inputs").show(ctx,|ui|{
-            ui.heading("Tape Decode Profile Maker 0.1.0-alpha.2");
+            ui.heading("Tape Decode Profile Maker 0.1.0-alpha.3");
             ui.add_enabled_ui(!busy,|ui|{
                 file_row(ui,"Decoder",&mut self.cfg.decoder);
                 file_row(ui,"RF capture",&mut self.cfg.input);
@@ -99,6 +121,35 @@ impl eframe::App for App {
                     });
                     ui.checkbox(&mut self.cfg.legacy,"Legacy chroma AGC");
                     ui.checkbox(&mut self.cfg.crosshatch,"Crosshatch");
+                });
+                let key=(self.cfg.input.clone(),self.cfg.format.clone());
+                if key!=self.timeline_key{
+                    self.timeline_key=key;self.samples=None;self.timeline_error.clear();
+                    self.cfg.start=0.0;
+                    if !self.cfg.input.is_empty(){match engine::sample_count(&self.cfg.input,&self.cfg.format){
+                        Ok(Some(n))=>self.samples=Some(n),Ok(None)=>self.timeline_error="FLAC total sample count unknown; enter Start manually.".into(),
+                        Err(e)=>self.timeline_error=format!("Timeline unavailable: {e}"),
+                    }}
+                }
+                if let Some(n)=self.samples{
+                    let total=n as f64/(self.cfg.rate*1e6);
+                    let end=(total-self.cfg.duration).max(0.0);
+                    self.cfg.start=self.cfg.start.clamp(0.0,end);
+                    ui.horizontal(|ui|{
+                        ui.label(timecode(self.cfg.start));
+                        let response=ui.add_sized([ui.available_width().max(120.0)-120.0,20.0],egui::Slider::new(&mut self.cfg.start,0.0..=end).show_value(false));
+                        if response.changed(){self.pending_seek=true;}
+                        if self.pending_seek&&(response.drag_stopped()||(!response.is_pointer_button_down_on()&&response.changed())){
+                            self.pending_seek=false;seek=true;
+                        }
+                        ui.label(timecode(total));
+                    });
+                }else if !self.timeline_error.is_empty(){ui.label(&self.timeline_error);}
+                ui.collapsing("Final color export settings",|ui|{
+                    file_row(ui,"tbc-video-export",&mut self.cfg.exporter);
+                    file_row(ui,"FFmpeg",&mut self.cfg.ffmpeg);
+                    ui.label("Optional export arguments, one token per line (MKV output; same settings as final export).");
+                    ui.add(egui::TextEdit::multiline(&mut self.cfg.export_args).desired_rows(3));
                 });
                 ui.horizontal(|ui|{
                     ui.label("Built-in profile");ui.text_edit_singleline(&mut self.cfg.base);
@@ -115,13 +166,26 @@ impl eframe::App for App {
                         self.status=match serde_json::from_str::<serde_json::Value>(&self.json).map_err(|e|e.to_string()).and_then(|v|std::fs::write(p,serde_json::to_string_pretty(&v).unwrap()).map_err(|e|e.to_string())){Ok(())=>"Profile saved".into(),Err(e)=>e};
                     }
                 }
-                if ui.checkbox(&mut self.color,"Color preview").changed(){self.refresh(ctx);}
+                if ui.add_enabled(!busy,egui::Checkbox::new(&mut self.color,"Final export color")).changed(){
+                    self.refresh(ctx);
+                    if self.color&&self.original.as_ref().is_some_and(|f|f.rgb.is_none()){seek=true;}
+                }
+                ui.selectable_value(&mut self.view,0,"Split");
+                ui.selectable_value(&mut self.view,1,"Reference");
+                ui.selectable_value(&mut self.view,2,"Candidate");
                 ui.checkbox(&mut self.fit,"Fit");
                 ui.add(egui::Slider::new(&mut self.zoom,0.5..=3.0).text("Zoom"));
                 ui.label(&self.best);
             });
+            if self.view==0{ui.add(egui::Slider::new(&mut self.split,0.0..=1.0).text("Reference / candidate"));}
             ui.label(&self.status);
+            if let Some(t)=self.shown_start{ui.label(format!("Preview excerpt starts at {}",timecode(t)));}
+            if self.color&&!self.color_error.is_empty(){
+                ui.colored_label(egui::Color32::YELLOW,"Final color unavailable — both images use Y-only. Expand for details.");
+                ui.collapsing("Color export error",|ui|{ui.label(&self.color_error);});
+            }
         });
+        if seek&&!busy&&!self.json.is_empty(){self.start(ctx,engine::Mode::Preview);}
         egui::SidePanel::right("json").resizable(true).default_width(340.0).show(ctx,|ui|{
             ui.heading("Profile JSON");
             ui.label("Edit any decoder parameter, then Decode A/B.");
@@ -130,20 +194,27 @@ impl eframe::App for App {
             });
         });
         egui::CentralPanel::default().show(ctx,|ui|{
-            let w=(ui.available_width()-12.0)/2.0;
-            egui::ScrollArea::both().show(ui,|ui|{
-                ui.horizontal_top(|ui|{
-                    for (label,tex) in [("Reference",&self.tex_a),("Candidate",&self.tex_b)]{
-                        ui.vertical(|ui|{
-                            ui.heading(label);
-                            if let Some(t)=tex{
-                                let size=t.size_vec2();let width=if self.fit{w.max(100.0)}else{size.x*self.zoom};
-                                // Display a single PAL/NTSC field with doubled vertical geometry.
-                                ui.add(egui::Image::new((t.id(),egui::vec2(width,width*size.y/size.x*2.0))));
-                            }else{ui.label("No decoded field");}
-                        });
+            let available=ui.available_size();
+            egui::ScrollArea::both().drag_to_scroll(self.view!=0).show(ui,|ui|{
+                if let (Some(a),Some(b))=(&self.tex_a,&self.tex_b){
+                    let color=self.color&&self.original.as_ref().is_some_and(|f|f.rgb.is_some())&&self.current.as_ref().is_some_and(|f|f.rgb.is_some())&&self.color_error.is_empty();
+                    let aspect=if color{4.0/3.0}else{a.size_vec2().x/(a.size_vec2().y*2.0)};
+                    let width=if self.fit{available.x.min(available.y*aspect).max(80.0)}else{a.size_vec2().x*self.zoom};
+                    let size=egui::vec2(width,width/aspect);
+                    ui.horizontal(|ui|{ui.label("Reference");ui.add_space((width-150.0).max(0.0));ui.label("Candidate");});
+                    let (rect,response)=ui.allocate_exact_size(size,egui::Sense::click_and_drag());
+                    let uv=egui::Rect::from_min_max(egui::pos2(0.0,0.0),egui::pos2(1.0,1.0));
+                    if self.view==0{
+                        if response.dragged()||response.clicked(){if let Some(pos)=response.interact_pointer_pos(){self.split=((pos.x-rect.left())/rect.width()).clamp(0.0,1.0);}}
+                        let x=rect.left()+rect.width()*self.split;
+                        ui.painter().image(b.id(),rect,uv,egui::Color32::WHITE);
+                        let left=egui::Rect::from_min_max(rect.min,egui::pos2(x,rect.bottom()));
+                        ui.painter().with_clip_rect(left.intersect(ui.clip_rect())).image(a.id(),rect,uv,egui::Color32::WHITE);
+                        ui.painter().line_segment([egui::pos2(x,rect.top()),egui::pos2(x,rect.bottom())],egui::Stroke::new(1.5,egui::Color32::WHITE));
+                    }else{
+                        ui.painter().image(if self.view==1{a.id()}else{b.id()},rect,uv,egui::Color32::WHITE);
                     }
-                });
+                }else{ui.label("Decode A/B to display matched images.");}
             });
         });
         if busy{ctx.request_repaint_after(std::time::Duration::from_millis(100));}
