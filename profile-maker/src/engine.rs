@@ -33,11 +33,17 @@ fn launch(cmd:&mut Command,log:&Path,cancel:&AtomicBool)->Result<()>{
     }
 }
 fn send(tx:&Sender<Event>,ctx:&eframe::egui::Context,e:Event){let _=tx.send(e);ctx.request_repaint();}
-fn load(cfg:&Config,dir:&Path,cancel:&AtomicBool)->Result<Value>{
-    let out=dir.join("base.json");let mut cmd=Command::new(&cfg.decoder);
+fn write_profile_command(cfg:&Config,out:&Path)->Command{
+    let mut cmd=Command::new(&cfg.decoder);
     cmd.arg("write-profile");
     if cfg.base_file.is_empty(){cmd.args(["--profile",&cfg.base]);}else{cmd.args(["--profile-file",&cfg.base_file]);}
-    cmd.arg("--out").arg(&out).arg("--overwrite");
+    // tape-decode accepts the destination as a positional argument.
+    cmd.arg("--overwrite").arg(out);
+    cmd
+}
+fn load(cfg:&Config,dir:&Path,cancel:&AtomicBool)->Result<Value>{
+    let out=dir.join("base.json");
+    let mut cmd=write_profile_command(cfg,&out);
     launch(&mut cmd,&dir.join("base.log"),cancel)?;
     Ok(serde_json::from_reader(File::open(out)?)?)
 }
@@ -212,6 +218,17 @@ pub fn run(cfg:Config,mode:Mode,cancel:&AtomicBool,tx:&Sender<Event>,ctx:&eframe
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn write_profile_uses_positional_destination(){
+        let mut cfg=Config::default();
+        cfg.base="PAL_VHS_LP".into();
+        let out=Path::new("base profile.json");
+        let args=|cfg:&Config|{
+            write_profile_command(cfg,out).get_args().map(|a|a.to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(args(&cfg),["write-profile","--profile","PAL_VHS_LP","--overwrite","base profile.json"].map(str::to_owned).to_vec());
+        cfg.base_file="custom profile.json".into();
+        assert_eq!(args(&cfg),["write-profile","--profile-file","custom profile.json","--overwrite","base profile.json"].map(str::to_owned).to_vec());
+    }
     #[test]fn candidate_unity_dc(){
         let p=candidate(&json!({"decoder_params":{"video_custom_luma_filters":null}}),40.0,28,-0.025,0.05).unwrap();
         let f=&p["decoder_params"]["video_custom_luma_filters"][0];

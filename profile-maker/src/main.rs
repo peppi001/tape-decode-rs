@@ -86,7 +86,7 @@ impl eframe::App for App {
         if refresh{self.refresh(ctx);}
         let busy=self.rx.is_some();
         egui::TopBottomPanel::top("inputs").show(ctx,|ui|{
-            ui.heading("Tape Decode Profile Maker 0.1.0-alpha.1");
+            ui.heading("Tape Decode Profile Maker 0.1.0-alpha.2");
             ui.add_enabled_ui(!busy,|ui|{
                 file_row(ui,"Decoder",&mut self.cfg.decoder);
                 file_row(ui,"RF capture",&mut self.cfg.input);

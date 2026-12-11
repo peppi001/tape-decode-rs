@@ -1,4 +1,4 @@
-# Profile Maker (experimental alpha.1)
+# Profile Maker (experimental alpha.2)
 
 Independent GUI, using the external tape-decode executable. No changes to the decoder or its workspace. Place the two executables together or select the decoder manually. Build: `cargo build --release --manifest-path profile-maker/Cargo.toml`.
 
