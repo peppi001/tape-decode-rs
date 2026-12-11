@@ -24,7 +24,7 @@ struct App {
     tex_a: Option<egui::TextureHandle>, tex_b: Option<egui::TextureHandle>,
     color: bool, zoom: f32, best: String, fit: bool,
     split:f32,view:u8, timeline_key:(String,String),samples:Option<u64>,timeline_error:String,
-    shown_start:Option<f64>, pending_seek:bool, color_error:String,
+    shown_start:Option<f64>, pending_seek:bool, color_error:String, duration_override:f64,
 }
 impl Default for App {
     fn default() -> Self {
@@ -32,7 +32,7 @@ impl Default for App {
             rx:None, cancel:Arc::new(AtomicBool::new(false)), original:None,current:None,
             tex_a:None,tex_b:None,color:true,zoom:1.0,best:String::new(),fit:true,
             split:0.5,view:0,timeline_key:(String::new(),String::new()),samples:None,timeline_error:String::new(),
-            shown_start:None,pending_seek:false,color_error:String::new()}
+            shown_start:None,pending_seek:false,color_error:String::new(),duration_override:0.0}
     }
 }
 impl App {
@@ -67,7 +67,14 @@ impl App {
             (Some(a),Some(b))=>match (&a.rgb,&b.rgb){(Some(a),Some(b))=>a.width==b.width&&a.height==b.height,_=>false},_=>false
         };
         self.color_error=if self.color{
-            self.original.as_ref().and_then(|f|f.color_error.clone()).or_else(||self.current.as_ref().and_then(|f|f.color_error.clone())).unwrap_or_default()
+            self.original.as_ref().and_then(|f|f.color_error.clone()).or_else(||self.current.as_ref().and_then(|f|f.color_error.clone())).or_else(||{
+                match (&self.original,&self.current){
+                    (Some(a),Some(b))=>match (&a.rgb,&b.rgb){
+                        (Some(a),Some(b)) if a.width!=b.width||a.height!=b.height=>Some("Exported image dimensions differ; cannot overlay color frames.".into()),
+                        _=>None,
+                    },_=>None,
+                }
+            }).unwrap_or_default()
         }else{String::new()};
         let texture=|name:&str,f:&Frame| {
             let (size,pixels)=if use_color{
@@ -124,15 +131,21 @@ impl eframe::App for App {
                 });
                 let key=(self.cfg.input.clone(),self.cfg.format.clone());
                 if key!=self.timeline_key{
-                    self.timeline_key=key;self.samples=None;self.timeline_error.clear();
+                    self.timeline_key=key;self.samples=None;self.timeline_error.clear();self.duration_override=0.0;self.pending_seek=false;
                     self.cfg.start=0.0;
                     if !self.cfg.input.is_empty(){match engine::sample_count(&self.cfg.input,&self.cfg.format){
-                        Ok(Some(n))=>self.samples=Some(n),Ok(None)=>self.timeline_error="FLAC total sample count unknown; enter Start manually.".into(),
+                        Ok(Some(n))=>self.samples=Some(n),Ok(None)=>self.timeline_error="FLAC total sample count unknown; enter capture length override for timeline.".into(),
                         Err(e)=>self.timeline_error=format!("Timeline unavailable: {e}"),
                     }}
                 }
-                if let Some(n)=self.samples{
-                    let total=n as f64/(self.cfg.rate*1e6);
+                if !self.cfg.input.is_empty(){
+                    ui.horizontal(|ui|{
+                        ui.label("Capture length override (s; 0 = automatic)");
+                        ui.add(egui::DragValue::new(&mut self.duration_override).speed(1.0).range(0.0..=1e7));
+                    });
+                }
+                let total=if self.duration_override>0.0{Some(self.duration_override)}else{self.samples.map(|n|n as f64/(self.cfg.rate*1e6))};
+                if let Some(total)=total{
                     let end=(total-self.cfg.duration).max(0.0);
                     self.cfg.start=self.cfg.start.clamp(0.0,end);
                     ui.horizontal(|ui|{

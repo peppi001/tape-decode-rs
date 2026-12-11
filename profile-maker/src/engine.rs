@@ -165,6 +165,10 @@ fn export_rgb(cfg:&Config,d:&Decoded,index:usize,cancel:&AtomicBool)->Result<Rgb
     let stem=d.y.file_stem().context("Missing TBC name")?.to_string_lossy();
     let video=dir.join(format!("{stem}-preview.mkv"));
     let image=dir.join(format!("{stem}-preview.ppm"));
+    // Never accidentally display an old result from a previous trial.
+    for p in [&video,&image]{
+        if p.exists(){fs::remove_file(p)?;}
+    }
     // Export the entire short excerpt so temporal color decoding gets
     // context on both sides. Use the same exporter/settings as final export.
     let mut cmd=Command::new(&cfg.exporter);
