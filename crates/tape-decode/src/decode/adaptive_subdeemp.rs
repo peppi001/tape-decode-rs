@@ -126,7 +126,7 @@ pub(super) fn refine(
         let noise_gate = smoothstep((rms-p.noise_floor_ire)/p.noise_floor_ire)
             * (1.0-smoothstep((rms-0.65*p.noise_ceiling_ire)/(0.35*p.noise_ceiling_ire)));
         let edge_gate = 1.0-smoothstep((edge_peak[i]-0.5*p.edge_threshold_ire)/(0.5*p.edge_threshold_ire));
-        let texture_gate = 1.0-smoothstep((coherent[i]-p.coherence_threshold)/(1.0-p.coherence_threshold));
+        let texture_gate = 1.0-smoothstep((coherent[i]-p.coherence_threshold)/(0.5*(1.0-p.coherence_threshold)));
         let rf_gate = if rf_reference[i] > 0.0 {
             smoothstep((env[i]/rf_reference[i]-0.35)/0.35)
         } else { 0.0 };
