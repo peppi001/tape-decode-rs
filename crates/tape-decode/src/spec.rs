@@ -212,6 +212,12 @@ pub struct DecoderSpec {
 
 impl DecoderSpec {
     pub fn new(request: &DecodeRequest) -> Result<Self> {
+        Self::new_with_luma_fir_eq(request, false)
+    }
+
+    /// Opt in to the profile's FIR luma equalizer. The original constructor
+    /// and all existing profiles keep their original behavior.
+    pub fn new_with_luma_fir_eq(request: &DecodeRequest, enable_fir: bool) -> Result<Self> {
         let sys_params = &request.decode_profile.sys_params;
         let decoder_params = &request.decode_profile.decoder_params;
         let decode_options = &request.decode_profile.decode_options;
@@ -561,9 +567,18 @@ impl DecoderSpec {
             )?
         };
 
+        let custom_filters = decoder_params.video_custom_luma_filters.as_deref().unwrap_or(&[]);
+        if enable_fir {
+            if request.rf_export_raw_tbc {
+                bail!("--luma-fir-eq cannot be used with --export-raw-tbc");
+            }
+            if custom_filters.iter().filter(|f| matches!(f, VideoLumaFilter::Fir { .. })).count() != 1 {
+                bail!("--luma-fir-eq requires exactly one Fir entry in video_custom_luma_filters");
+            }
+        }
         let custom_video =
             if let Some(custom_luma_filters) = &decoder_params.video_custom_luma_filters {
-                gen_custom_video_filters(custom_luma_filters, freq_hz, blocklen)?
+                gen_custom_video_filters(custom_luma_filters, freq_hz, blocklen, enable_fir)?
             } else {
                 vec![Complex64::new(1.0, 0.0); blocklen / 2 + 1]
             };
@@ -1857,6 +1872,7 @@ fn gen_custom_video_filters(
     filter_list: &[VideoLumaFilter],
     freq_hz: f64,
     block_len: usize,
+    enable_fir: bool,
 ) -> Result<Vec<Complex64>> {
     let mut ret = vec![Complex64::new(1.0, 0.0); block_len / 2 + 1];
     for filter in filter_list {
@@ -1885,9 +1901,117 @@ fn gen_custom_video_filters(
                 let fft = filtfft(&b, &a, block_len, false);
                 ret = multiply(&ret, &fft);
             }
+            VideoLumaFilter::Fir { sample_rate_hz, anchor, taps } => {
+                if enable_fir {
+                    let response = gen_luma_fir(taps, *anchor, *sample_rate_hz, freq_hz, block_len)?;
+                    // Skip an exact identity rather than introducing even a
+                    // redundant complex multiplication in the reference path.
+                    if !(taps[*anchor] == 1.0 && taps.iter().enumerate().all(|(i, &v)| i == *anchor || v == 0.0)) {
+                        ret = multiply(&ret, &response);
+                    }
+                }
+            }
         }
     }
     Ok(ret)
+}
+
+/// Real, optionally noncausal FIR response for the existing luma FFT.
+/// The finite support is far shorter than the discarded block margins.
+/// No extra transform, allocation or per-sample work in the hot path.
+fn gen_luma_fir(
+    taps: &[f64],
+    anchor: usize,
+    sample_rate_hz: f64,
+    freq_hz: f64,
+    block_len: usize,
+) -> Result<Vec<Complex64>> {
+    if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 ||
+        !freq_hz.is_finite() || freq_hz <= 0.0 ||
+        (sample_rate_hz - freq_hz).abs() > freq_hz * 1e-6 {
+        bail!("FIR sample_rate_hz must match the RF input sample rate ({freq_hz} Hz)");
+    }
+    if taps.is_empty() || taps.len() > 129 || anchor >= taps.len() {
+        bail!("FIR requires 1 to 129 taps and an anchor inside the tap array");
+    }
+    if block_len < 2 || block_len % 2 != 0 ||
+        anchor > BLOCKCUT.min(block_len / 2 - 1) / 4 ||
+        taps.len() - 1 - anchor > BLOCKCUT_END.min(block_len / 2 - 1) / 4 {
+        bail!("FIR support exceeds the permitted FFT block margins");
+    }
+    if taps.iter().any(|v| !v.is_finite()) {
+        bail!("FIR taps must be finite");
+    }
+    let dc = taps.iter().sum::<f64>();
+    let l1 = taps.iter().map(|v| v.abs()).sum::<f64>();
+    if (dc - 1.0).abs() > 1e-6 || l1 > 4.0 {
+        bail!("FIR requires unity DC gain (tap sum 1) and sum of absolute taps <= 4");
+    }
+    let mut response = Vec::with_capacity(block_len / 2 + 1);
+    for k in 0..=block_len / 2 {
+        let omega = std::f64::consts::TAU * k as f64 / block_len as f64;
+        let mut h = Complex64::new(0.0, 0.0);
+        for (i, &tap) in taps.iter().enumerate() {
+            if tap == 0.0 { continue; }
+            let delay = i as f64 - anchor as f64;
+            let (sin, cos) = (-omega * delay).sin_cos();
+            h += Complex64::new(tap * cos, tap * sin);
+        }
+        // Real-input half spectra must have real DC and Nyquist bins.
+        if k == 0 || k == block_len / 2 { h.im = 0.0; }
+        response.push(h);
+    }
+    Ok(response)
+}
+
+#[cfg(test)]
+mod luma_fir_tests {
+    use super::*;
+    const RATE: f64 = 17_897_727.3;
+
+    #[test]
+    fn disabled_fir_keeps_existing_filter_exactly() {
+        let analog = VideoLumaFilter::Analog {
+            zeros_tau: vec![1e-7], poles_tau: vec![2e-7],
+        };
+        let fir = VideoLumaFilter::Fir {
+            sample_rate_hz: RATE, anchor: 1, taps: vec![-0.1, 1.0, 0.1],
+        };
+        let expected = gen_custom_video_filters(&[analog.clone()], RATE, BLOCKSIZE, false).unwrap();
+        let actual = gen_custom_video_filters(&[analog.clone(), fir], RATE, BLOCKSIZE, false).unwrap();
+        assert_eq!(expected, actual);
+        let identity = VideoLumaFilter::Fir { sample_rate_hz: RATE, anchor: 1, taps: vec![0.0, 1.0, 0.0] };
+        let enabled = gen_custom_video_filters(&[analog, identity], RATE, BLOCKSIZE, true).unwrap();
+        assert_eq!(expected, enabled);
+    }
+
+    #[test]
+    fn centered_fir_has_correct_advance_and_delay() {
+        let n = 1024;
+        let delay = gen_luma_fir(&[0.0, 1.0], 0, RATE, RATE, n).unwrap();
+        let advance = gen_luma_fir(&[1.0, 0.0], 1, RATE, RATE, n).unwrap();
+        assert!((delay[n / 4] - Complex64::new(0.0, -1.0)).norm() < 1e-12);
+        assert!((advance[n / 4] - Complex64::new(0.0, 1.0)).norm() < 1e-12);
+        assert_eq!(delay[0], Complex64::new(1.0, 0.0));
+        assert_eq!(advance[n / 2].im, 0.0);
+        let h = gen_luma_fir(&[-0.1, 1.0, 0.1], 1, RATE, RATE, n).unwrap();
+        assert!((h[n / 4] - Complex64::new(1.0, -0.2)).norm() < 1e-12);
+    }
+
+    #[test]
+    fn rejects_invalid_fir() {
+        for (taps, anchor, rate) in [
+            (vec![], 0, RATE),
+            (vec![1.0], 1, RATE),
+            (vec![1.0; 130], 0, RATE),
+            (vec![0.5], 0, RATE),
+            (vec![f64::NAN], 0, RATE),
+            (vec![3.0, -2.0], 0, RATE),
+            (vec![1.0], 0, 40e6),
+        ] {
+            assert!(gen_luma_fir(&taps, anchor, rate, RATE, BLOCKSIZE).is_err());
+        }
+    }
 }
 
 fn firwin_lowpass(numtaps: usize, cutoff_norm_to_nyquist: f64) -> Vec<f64> {

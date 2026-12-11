@@ -89,6 +89,38 @@ cat /dev/cxadc0 \
   | mpv -
 ```
 
+## Experimental luma FIR equalizer
+
+The optional `--luma-fir-eq` switch enables a user-defined real FIR filter in the existing demodulated-luma FFT filter chain, before nonlinear/sub-deemphasis. No extra FFT is performed during decoding. The normal decoder constructor and existing profiles retain their original path. Without the switch, all Fir entries are ignored; Analog and Shelf entries remain unchanged.
+
+Add exactly one Fir entry to the profile's `decoder_params.video_custom_luma_filters` array, preserving any existing Analog or Shelf entries. For example, an identity filter at the CXADC 17.8977273 MSPS input rate:
+
+```json
+{
+  "kind": "Fir",
+  "sample_rate_hz": 17897727.3,
+  "anchor": 1,
+  "taps": [0.0, 1.0, 0.0]
+}
+```
+
+The example is intentionally an identity, not an optimized restoration profile. The anchor selects zero delay; smaller indices are advances and larger indices are delays. Taps are at the **RF input sample rate**, not the TBC output rate. The implementation accepts 1–129 finite taps, unity DC gain, a maximum absolute tap sum of 4, and requires the configured sample rate to match the capture within one part per million. It rejects missing or multiple Fir entries when enabled. Raw TBC export bypasses this stage and is incompatible with the switch.
+
+```bash
+tape-decode decode \
+  --profile-file custom-profile.json \
+  --luma-fir-eq \
+  --frequency 17.8977273 \
+  --input-format flac \
+  --legacy-chroma-agc \
+  --luma-out decoded.tbc \
+  --chroma-out decoded_chroma.tbc \
+  --metadata-out decoded.tbc.json \
+  capture.flac
+```
+
+The FIR response is computed at initialization and combined with the existing luma filter. It does not modify the RF or dedicated sync filter. The enabled mode is experimental: assess image quality, timing, clipping and chroma alignment on representative captures. No built-in coefficients or profiles have been changed.
+
 ## Using in your project
 
 The tape-decode crate hosting the main decoder can be used as a library in your Rust project. You can also use a `cdylib` to call the decoder from other languages.

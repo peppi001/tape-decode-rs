@@ -30,6 +30,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
+      - name: Test workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo test --workspace --locked
+
       - name: Build all microarchitecture levels
         shell: bash
         run: |
