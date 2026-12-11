@@ -252,6 +252,103 @@ fn score(d:&Decoded,i:usize,edges:&[Edge])->Result<f64>{
     }
     Ok(sum/edges.len().max(1) as f64)
 }
+// Measure coherent horizontal detail, not raw high-frequency energy.
+ // Average four adjacent field lines and correlate horizontal gradients
+ // between successive groups. Incoherent noise contributes much less than
+ // structure; a four-line average also suppresses alternating crosshatch.
+ // Use fixed 32x20 tiles and the strongest reference quartile at each scale.
+const DETAIL_LAGS:[usize;4]=[1,2,4,8];
+#[derive(Debug)]
+struct DetailScale{lag:usize,tiles:Vec<(usize,f64)>}
+#[derive(Debug)]
+struct DetailReference{width:usize,groups:usize,scales:Vec<DetailScale>}
+fn detail_plane(g:Geometry,data:&[u16],scale:f64)->(usize,usize,Vec<f64>){
+    let (top,bottom)=g.bounds();
+    let w=g.x1-g.x0;
+    let groups=(bottom-top)/20*5;
+    let mut plane=vec![0.0;w*groups];
+    for r in 0..groups{
+        for x in 0..w{
+            plane[r*w+x]=(0..4).map(|j|data[(top+r*4+j)*g.width+g.x0+x] as f64).sum::<f64>()/(4.0*scale);
+        }
+    }
+    (w,groups,plane)
+}
+fn tile_coherence(plane:&[f64],w:usize,groups:usize,lag:usize)->Vec<f64>{
+    if w<=lag||groups<5{return Vec::new()}
+    let cols=(w-lag)/32;
+    let mut out=Vec::with_capacity(cols*(groups/5));
+    for r in 0..groups/5{
+        for c in 0..cols{
+            let mut s=0.0;
+            for dy in 0..4{
+                let y=(r*5+dy)*w;
+                for x in c*32..c*32+32{
+                    let a=plane[y+x+lag]-plane[y+x];
+                    let b=plane[y+w+x+lag]-plane[y+w+x];
+                    s+=a*b;
+                }
+            }
+            out.push(s);
+        }
+    }
+    out
+}
+fn quantile(mut data:Vec<f64>,fraction:f64)->f64{
+    if data.is_empty(){return 1.0}
+    data.sort_by(f64::total_cmp);
+    data[((data.len()-1) as f64*fraction).floor() as usize]
+}
+fn detail_reference(g:Geometry,data:&[u16],scale:f64)->DetailReference{
+    let (width,groups,plane)=detail_plane(g,data,scale);
+    let scales=DETAIL_LAGS.into_iter().map(|lag|{
+        let energy=tile_coherence(&plane,width,groups,lag);
+        let threshold=quantile(energy.clone(),0.75).max(0.002);
+        let tiles=energy.into_iter().enumerate().filter(|&(_,v)|v>=threshold).collect();
+        DetailScale{lag,tiles}
+    }).collect();
+    DetailReference{width,groups,scales}
+}
+#[derive(Clone,Copy,Debug)]
+struct DetailCheck{global_min:f64,local_min:f64,global_max:f64,ok:bool}
+fn check_detail(reference:&DetailReference,g:Geometry,data:&[u16],scale:f64)->DetailCheck{
+    let (w,groups,plane)=detail_plane(g,data,scale);
+    let mut result=DetailCheck{global_min:1.0,local_min:1.0,global_max:1.0,ok:true};
+    if w!=reference.width||groups!=reference.groups{result.ok=false;return result}
+    let mut measured=0;
+    for s in &reference.scales{
+        if s.tiles.len()<8{continue}
+        measured+=1;
+        let energy=tile_coherence(&plane,w,groups,s.lag);
+        let mut sum=0.0;let mut baseline=0.0;let mut local=Vec::with_capacity(s.tiles.len());
+        for &(i,v) in &s.tiles{
+            let b=energy[i];
+            sum+=b;baseline+=v;local.push((b/v).max(0.0).sqrt());
+        }
+        let global=(sum/baseline).max(0.0).sqrt();
+        let lower=quantile(local,0.10);
+        // Hard acceptance guard, not a weighted objective that can be
+        // traded away for a better edge score. Slight band-specific
+        // attenuation is allowed, but not widespread detail loss.
+        let local_floor=match s.lag{1|2=>0.70,4=>0.80,_=>0.88};
+        let global_floor=if s.lag<=2{0.95}else{0.96};
+        result.ok&=global>=global_floor&&global<=1.20&&lower>=local_floor;
+        result.global_min=result.global_min.min(global);
+        result.local_min=result.local_min.min(lower);
+        result.global_max=result.global_max.max(global);
+    }
+    // A flat or nearly blank scene cannot validate texture preservation.
+    result.ok&=measured>=3;
+    result
+}
+fn edge_retention(d:&Decoded,index:usize,edges:&[Edge])->Result<(f64,f64)>{
+    let data=read_field(&d.y,d.g.samples(),index)?;
+    let ratios:Vec<f64>=edges.iter().map(|e|{
+        let row=&data[e.r*d.g.width..(e.r+1)*d.g.width];
+        (row[e.x+2] as f64-row[e.x-2] as f64)*e.sign/((e.hi-e.lo).abs()*e.slope)
+    }).collect();
+    Ok((quantile(ratios.clone(),0.50),quantile(ratios,0.10)))
+}
 fn candidate(base:&Value,rate:f64,delay:usize,even:f64,odd:f64)->Result<Value>{
     let mut p=base.clone();let dp=p.get_mut("decoder_params").and_then(Value::as_object_mut).context("Missing decoder_params")?;
     let filters=dp.entry("video_custom_luma_filters").or_insert(json!([]));if filters.is_null(){*filters=json!([]);}
@@ -342,20 +439,25 @@ pub fn run(cfg:Config,mode:Mode,cancel:&AtomicBool,tx:&Sender<Event>,ctx:&eframe
         let b=(score(d,v1,&ev1)?*ev1.len() as f64+score(d,v2,&ev2)?*ev2.len() as f64)/(ev1.len()+ev2.len()) as f64;
         Ok((a,b))
     };
+    let fields=[train,v1,v2];
+    let detail_refs=fields.iter().map(|&i|{
+        let data=read_field(&initial.y,initial.g.samples(),i)?;
+        Ok(detail_reference(initial.g,&data,initial.levels.white-initial.levels.black))
+    }).collect::<Result<Vec<_>>>()?;
     let (start1,start2)=measure(&initial)?;
     if start1<=1e-12||start2<=1e-12{
         send(tx,ctx,Event::Summary("No FIR change: reference edge error is already negligible.".into()));return Ok(())
     }
     let mut best=1.0;let mut best_train=1.0;let mut best_valid=1.0;
     let mut best_profile=cfg.profile.clone();
-    let mut tested=0usize;let mut rejected_sync=0usize;let mut improved=0usize;
+    let mut tested=0usize;let mut rejected_sync=0usize;let mut rejected_detail=0usize;let mut improved=0usize;
     let mut best_measured:Option<(f64,f64)>=None;
-    let mut last_diff=String::new();
+    let mut last_diff=String::new();let mut last_detail=String::new();
     // Try removing an imported FIR, then accumulate corrections around
     // the best profile over a coarse and fine coordinate search.
     // 1 + 6*8 + 4*4 = at most 65 native decode trials.
-    let stages=[(0.12,0.07),(0.25,0.07),(0.45,0.07),(0.70,0.07),(0.95,0.055),(1.2,0.04),
-        (0.12,0.025),(0.25,0.025),(0.45,0.025),(0.70,0.025)];
+    let stages=[(0.12,0.035),(0.25,0.035),(0.45,0.035),(0.70,0.035),(0.95,0.025),(1.2,0.02),
+        (0.12,0.012),(0.25,0.012),(0.45,0.012),(0.70,0.012)];
     let mut plans:Vec<(f64,f64,f64)>=vec![(0.0,0.0,0.0)];
     for (i,(delay,step)) in stages.into_iter().enumerate(){
         for (even,odd) in [(-1.0,0.0),(1.0,0.0),(0.0,-1.0),(0.0,1.0),(-0.5,-1.0),(-0.5,1.0),(0.5,-1.0),(0.5,1.0)].into_iter().take(if i<6{8}else{4}){
@@ -372,8 +474,8 @@ pub fn run(cfg:Config,mode:Mode,cancel:&AtomicBool,tx:&Sender<Event>,ctx:&eframe
             match perturb(&stage_seed,cfg.rate,delay,even,odd)?{Some(p)=>p,None=>continue}
         };
         if p==cfg.profile||p==best_profile{continue}
-        send(tx,ctx,Event::Status(format!("FIR trial {}/{} | tested {} | accepted {} | alignment rejects {} | best edge error {:.2}% / {:.2}%",
-            i+1,total,tested,improved,rejected_sync,100.0*best_train,100.0*best_valid)));
+        send(tx,ctx,Event::Status(format!("FIR trial {}/{} | tested {} | accepted {} | alignment rejects {} | detail rejects {} | best edge error {:.2}% / {:.2}%",
+            i+1,total,tested,improved,rejected_sync,rejected_detail,100.0*best_train,100.0*best_valid)));
         let trial=decode(&cfg,&p,dir,&input,&format,"trial",cancel)?;
         tested+=1;
         if !compatible(&initial,&trial){rejected_sync+=1;continue}
@@ -381,17 +483,34 @@ pub fn run(cfg:Config,mode:Mode,cancel:&AtomicBool,tx:&Sender<Event>,ctx:&eframe
         let (r1,r2)=(ratio(s1,start1),ratio(s2,start2));
         if best_measured.is_none_or(|(a,b)|r1+r2<a+b){best_measured=Some((r1,r2));}
         if accepted(s1,s2,start1,start2,best){
+            // Evaluate the actual native decoded candidate on each field,
+            // not an approximation of the FIR response. Reject even if the
+            // edge-error score is excellent whenever structure is lost.
+            let mut min_detail=1.0_f64;let mut min_local=1.0_f64;
+            let mut min_slope=1.0_f64;let mut detail_ok=true;
+            for (j,&idx) in fields.iter().enumerate(){
+                let data=read_field(&trial.y,trial.g.samples(),idx)?;
+                let q=check_detail(&detail_refs[j],trial.g,&data,trial.levels.white-trial.levels.black);
+                let ed=match j{0=>&e1,1=>&ev1,_=>&ev2};
+                let (median,lower)=edge_retention(&trial,idx,ed)?;
+                min_detail=min_detail.min(q.global_min);min_local=min_local.min(q.local_min);
+                min_slope=min_slope.min(median);
+                detail_ok&=q.ok&&median>=0.97&&lower>=0.85&&median<=1.20;
+            }
+            if !detail_ok{rejected_detail+=1;continue}
+            last_detail=format!("Coherent detail >= {:.1}% | local >= {:.1}% | median edge slope >= {:.1}%",
+                100.0*min_detail,100.0*min_local,100.0*min_slope);
             best=(r1+r2)*0.5;best_train=r1;best_valid=r2;best_profile=p.clone();improved+=1;
             last_diff=y_difference(&initial,&trial,index)?;
-            let info=format!("Accepted {} | edge improvement {:.2}% / validation {:.2}% | {}",improved,100.0*(1.0-r1),100.0*(1.0-r2),last_diff);
+            let info=format!("Accepted {} | edge-score improvement {:.2}% / validation {:.2}% | {} | {}",improved,100.0*(1.0-r1),100.0*(1.0-r2),last_detail,last_diff);
             send(tx,ctx,Event::Candidate(frame(&cfg,&trial,index,cancel)?,serde_json::to_string_pretty(&p)?,info));
         }
     }
     let summary=if improved==0{
         let detail=best_measured.map(|(a,b)|format!(" Best measured edge error {:.2}% / validation {:.2}% of input.",100.0*a,100.0*b)).unwrap_or_else(||" No aligned candidates could be measured.".into());
-        format!("No FIR change: {} tested, {} alignment rejects, 0 accepted. Original profile retained.{}",tested,rejected_sync,detail)
+        format!("No FIR change: {} tested, {} alignment rejects, {} detail rejects, 0 accepted. Original profile retained.{}",tested,rejected_sync,rejected_detail,detail)
     }else{
-        format!("FIR complete: {} tested, {} accepted, {} alignment rejects. Edge improvement {:.2}% / validation {:.2}%. {}",tested,improved,rejected_sync,100.0*(1.0-best_train),100.0*(1.0-best_valid),last_diff)
+        format!("FIR complete: {} tested, {} accepted, {} alignment rejects, {} detail rejects. Edge-score improvement {:.2}% / validation {:.2}%. {} | {}",tested,improved,rejected_sync,rejected_detail,100.0*(1.0-best_train),100.0*(1.0-best_valid),last_detail,last_diff)
     };
     send(tx,ctx,Event::Summary(summary));
     Ok(())
@@ -440,6 +559,29 @@ mod tests{
         assert!(!accepted(1.0,0.8,1.0,1.0,1.0));
         assert!(accepted(0.8,0.9,1.0,1.0,1.0));
         assert!(!accepted(0.8,0.9,1.0,1.0,0.84));
+    }
+    #[test]fn coherent_detail_guard_rejects_blur_and_preserves_identity(){
+        let g=Geometry{system:System::PAL,width:1135,height:313,sample_rate:17734375.0,x0:185,x1:1107};
+        let mut a=vec![0u16;g.samples()];
+        for r in 0..g.height{
+            for x in 0..g.width{
+                let phase=x as f64*0.8;
+                let signal=phase.sin()*3500.0+(x as f64*0.24).sin()*4500.0;
+                a[r*g.width+x]=(30000.0+signal) as u16;
+            }
+        }
+        let scale=44672.0;
+        let reference=detail_reference(g,&a,scale);
+        assert!(check_detail(&reference,g,&a,scale).ok);
+        let mut blurred=a.clone();
+        for r in 0..g.height{
+            for x in 4..g.width-4{
+                let sum=(x-4..=x+4).map(|j|a[r*g.width+j] as u32).sum::<u32>();
+                blurred[r*g.width+x]=(sum/9) as u16;
+            }
+        }
+        let q=check_detail(&reference,g,&blurred,scale);
+        assert!(!q.ok&&q.global_min<0.90,"{q:?}");
     }
     #[test]fn candidate_unity_dc(){
         let p=candidate(&json!({"decoder_params":{"video_custom_luma_filters":null}}),40.0,28,-0.025,0.05).unwrap();
