@@ -17,8 +17,8 @@ use crate::profiles::{flatten_profile, load_profile, load_profile_file, profile_
 use crate::reader::{open_source, DecodeReader, SampleFormat};
 use crate::writer::DecodeWriter;
 use tape_decode::{
-    DecodeRequest, DecoderSpec, DropOuts, FieldInfoEntry, FieldOrderAction, Ire0Adjust,
-    NotchFilter, WowInterpolation,
+    DecodeProfile, DecodeRequest, DecoderSpec, DropOuts, FieldInfoEntry, FieldOrderAction, Ire0Adjust,
+    NotchFilter, VideoLumaFilter, WowInterpolation,
 };
 
 const DEFAULT_THRESHOLD_P_DDD: f32 = 0.18;
@@ -162,6 +162,11 @@ struct DecodeArgs {
     /// Enable the profile's optional Fir luma equalizer (experimental).
     #[arg(long, conflicts_with = "export_raw_tbc")]
     luma_fir_eq: bool,
+
+    /// Apply the preferred manual FIR correction: 0.250 us, -10% even, +10% odd.
+    /// Generates coefficients at the selected RF sample rate; no profile file needed.
+    #[arg(long, conflicts_with_all = ["export_raw_tbc", "luma_fir_eq"])]
+    luma_fir_default: bool,
 
     /// Enable configurable fast crosshatch removal (experimental; requires chroma output).
     #[arg(long, conflicts_with = "export_raw_tbc", requires = "chroma_out")]
@@ -392,6 +397,37 @@ pub fn run_cli() -> Result<()> {
     }
 }
 
+// Match the GUI's manual FIR basis on an identity seed. The delay
+// is quantized to an integer reference sample, as in Profile Maker.
+const PREFERRED_FIR_DELAY_US: f64 = 0.250;
+const PREFERRED_FIR_EVEN: f64 = -0.10;
+const PREFERRED_FIR_ODD: f64 = 0.10;
+
+fn preferred_fir(rate_mhz: f64) -> Result<VideoLumaFilter> {
+    if !(2.0..=1000.0).contains(&rate_mhz) {
+        bail!("FIR input sample rate must be between 2 and 1000 MHz");
+    }
+    let d = (PREFERRED_FIR_DELAY_US * rate_mhz).round().clamp(1.0, 64.0) as usize;
+    let mut taps = vec![0.0; 2 * d + 1];
+    taps[d] = 1.0;
+    taps[0] += PREFERRED_FIR_EVEN - PREFERRED_FIR_ODD;
+    taps[d] -= 2.0 * PREFERRED_FIR_EVEN;
+    taps[2 * d] += PREFERRED_FIR_EVEN + PREFERRED_FIR_ODD;
+    let dc = taps.iter().sum::<f64>();
+    taps[d] += 1.0 - dc;
+    Ok(VideoLumaFilter::Fir { sample_rate_hz: rate_mhz * 1e6, anchor: d, taps })
+}
+
+fn install_preferred_fir(profile: &mut DecodeProfile, rate_mhz: f64) -> Result<()> {
+    let filter = preferred_fir(rate_mhz)?;
+    let filters = profile.decoder_params.video_custom_luma_filters.get_or_insert_with(Vec::new);
+    if filters.iter().any(|f| matches!(f, VideoLumaFilter::Fir { .. })) {
+        bail!("--luma-fir-default cannot replace a profile's existing FIR; use --luma-fir-eq for that profile");
+    }
+    filters.push(filter);
+    Ok(())
+}
+
 fn run_decode(cli: DecodeArgs) -> Result<()> {
     let filter = if cli.debug { "debug" } else { "info" };
     let _ = tracing_subscriber::fmt()
@@ -401,13 +437,23 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
         )
         .try_init();
 
-    let profile = match (cli.profile.as_deref(), cli.profile_file.as_deref()) {
+    let mut profile = match (cli.profile.as_deref(), cli.profile_file.as_deref()) {
         (Some(name), None) => load_profile(name)?,
         (None, Some(path)) => load_profile_file(path)?,
         _ => bail!("exactly one of --profile or --profile-file is required"),
     };
+    let input_rate_mhz = cli.frequency.unwrap_or(40.0);
+    if cli.luma_fir_default {
+        install_preferred_fir(&mut profile, input_rate_mhz)?;
+        let d = (PREFERRED_FIR_DELAY_US * input_rate_mhz).round().clamp(1.0,64.0);
+        tracing::info!(
+            "Preferred FIR: requested 0.250 us, effective {:.6} us ({} samples), even -10%, odd +10%, RF {:.9} MHz",
+            d / input_rate_mhz, d as usize, input_rate_mhz
+        );
+    }
+    let enable_fir = cli.luma_fir_eq || cli.luma_fir_default;
     let mut request = DecodeRequest {
-        inputfreq: cli.frequency.unwrap_or(40.0),
+        inputfreq: input_rate_mhz,
 
         chroma_trap: cli.chroma_trap,
         sharpness: cli.sharpness,
@@ -488,7 +534,7 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
         bail!("metadata output cannot be standard output");
     }
     // Every option is checked before an output file is created.
-    let mut spec = Arc::new(DecoderSpec::new_with_crosshatch(&request, cli.luma_fir_eq, cli.crosshatch_remove)?);
+    let mut spec = Arc::new(DecoderSpec::new_with_crosshatch(&request, enable_fir, cli.crosshatch_remove)?);
     if cli.chroma_out.is_some() && !spec.decodes_chroma() {
         bail!("--chroma-out: the profile is monochrome and decodes no chroma");
     }
@@ -564,7 +610,7 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
         };
         let trim = calibrate_secam_lo_trim(
             &mut reader,
-            Arc::new(DecoderSpec::new_with_crosshatch(&calibration, cli.luma_fir_eq, cli.crosshatch_remove)?),
+            Arc::new(DecoderSpec::new_with_crosshatch(&calibration, enable_fir, cli.crosshatch_remove)?),
             start_offset,
             SECAM_CALIBRATION_FIELDS,
         )?;
@@ -575,7 +621,7 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
                     "SECAM servo two-pass: converged LO trim {trim:.0} Hz, starting decode"
                 );
                 request.secam_lo_trim = Some(trim);
-                spec = Arc::new(DecoderSpec::new_with_crosshatch(&request, cli.luma_fir_eq, cli.crosshatch_remove)?);
+                spec = Arc::new(DecoderSpec::new_with_crosshatch(&request, enable_fir, cli.crosshatch_remove)?);
             }
             None => tracing::warn!(
                 "SECAM servo two-pass: no usable carrier measurements, starting decode without a seeded trim"
@@ -1115,5 +1161,60 @@ fn report_json(candidate: &Path, total_errors: usize, errors: &[String], failed:
             eprintln!("  {error}");
         }
         *failed = true;
+    }
+}
+
+#[cfg(test)]
+mod preferred_fir_tests {
+    use super::*;
+
+    #[test]
+    fn preferred_fir_matches_gui_basis() {
+        for (rate, expected_delay) in [(40.0, 10), (17.8977273, 4), (28.6363636, 7)] {
+            let VideoLumaFilter::Fir { sample_rate_hz, anchor, taps } = preferred_fir(rate).unwrap() else {
+                panic!("expected FIR");
+            };
+            assert_eq!(sample_rate_hz, rate * 1e6);
+            assert_eq!(anchor, expected_delay);
+            assert_eq!(taps.len(), 2 * anchor + 1);
+            assert!((taps[0] + 0.20).abs() < 1e-12);
+            assert!((taps[anchor] - 1.20).abs() < 1e-12);
+            assert!(taps.iter().enumerate().all(|(i, v)| i == 0 || i == anchor || *v == 0.0));
+            assert!((taps.iter().sum::<f64>() - 1.0).abs() < 1e-12);
+        }
+        assert!(preferred_fir(f64::NAN).is_err());
+        assert!(preferred_fir(1.0).is_err());
+    }
+
+    #[test]
+    fn preferred_fir_preserves_other_filters_and_rejects_stacking() {
+        let mut profile = load_profile("PAL_VHS_LP").unwrap();
+        profile.decoder_params.video_custom_luma_filters = Some(vec![
+            VideoLumaFilter::Analog { zeros_tau: vec![1e-7], poles_tau: vec![2e-7] }
+        ]);
+        install_preferred_fir(&mut profile, 40.0).unwrap();
+        let filters = profile.decoder_params.video_custom_luma_filters.as_ref().unwrap();
+        assert_eq!(filters.len(), 2);
+        assert!(matches!(&filters[0], VideoLumaFilter::Analog { zeros_tau, poles_tau }
+            if zeros_tau == &[1e-7] && poles_tau == &[2e-7]));
+        assert!(matches!(&filters[1], VideoLumaFilter::Fir { anchor: 10, .. }));
+        assert!(install_preferred_fir(&mut profile, 40.0).is_err());
+        assert_eq!(profile.decoder_params.video_custom_luma_filters.as_ref().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn preferred_fir_cli_is_opt_in_and_conflicts_are_enforced() {
+        let common = ["tape-decode","decode","--profile","PAL_VHS_LP","--luma-out","out.tbc","input.flac"];
+        let Command::Decode(args) = Cli::try_parse_from(common).unwrap().command else {panic!("expected decode");};
+        assert!(!args.luma_fir_default && !args.luma_fir_eq);
+        let mut enabled = common.to_vec();
+        enabled.push("--luma-fir-default");
+        let Command::Decode(args) = Cli::try_parse_from(&enabled).unwrap().command else {panic!("expected decode");};
+        assert!(args.luma_fir_default);
+        for conflict in ["--luma-fir-eq","--export-raw-tbc"] {
+            let mut invalid=enabled.clone();
+            invalid.push(conflict);
+            assert!(Cli::try_parse_from(invalid).is_err());
+        }
     }
 }

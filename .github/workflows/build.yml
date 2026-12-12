@@ -7,6 +7,18 @@ on:
   workflow_dispatch:
 
 jobs:
+  preferred-fir-tests:
+    name: Preferred FIR regression tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust
+        run: |
+          rustup toolchain install nightly --profile minimal
+          rustup default nightly
+      - name: Test CLI correction
+        run: cargo test -p tape-decode-cli preferred_fir_tests
+
   windows:
     name: Windows x86-64
     runs-on: windows-latest

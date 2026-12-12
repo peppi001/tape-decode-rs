@@ -121,6 +121,37 @@ tape-decode decode \
 
 The FIR response is computed at initialization and combined with the existing luma filter. It does not modify the RF or dedicated sync filter. The enabled mode is experimental: assess image quality, timing, clipping and chroma alignment on representative captures. No built-in coefficients or profiles have been changed.
 
+### Preferred manual FIR correction
+
+Use `--luma-fir-default` to apply the GUI's preferred manual FIR settings
+on an identity seed: delay 0.250 us, even amplitude -10%, odd phase +10%.
+No custom JSON profile is required. Existing Analog and Shelf filters are
+preserved. The delay is rounded to a whole sample at the selected RF input
+rate (10 samples at 40 MSPS, 4 at 17.8977273 MSPS), matching the GUI basis.
+The resulting unity-DC FIR has coefficients -0.2 at the negative delay,
+1.2 at the anchor, and zero elsewhere. The requested and effective delay
+are logged. Example:
+
+```bash
+tape-decode decode \
+  --profile PAL_VHS_LP \
+  --luma-fir-default \
+  --frequency 40 \
+  --input-format flac \
+  --legacy-chroma-agc \
+  --luma-out decoded.tbc \
+  --chroma-out decoded_chroma.tbc \
+  --metadata-out decoded.tbc.json \
+  input.flac
+```
+
+This switch is independent of crosshatch and does not change any built-in
+profile. It conflicts with raw TBC export and `--luma-fir-eq`. A profile
+containing an existing FIR is rejected rather than overwritten or stacked;
+use the original `--luma-fir-eq` switch for such profiles. Omitting both
+switches leaves the original decode path unchanged. The preferred values
+were visually selected in the GUI; they are not a universal optimum.
+
 ## Experimental fast crosshatch removal
 
 `--crosshatch-remove` optionally rejects narrow, line-phase-dependent crosshatch bands after TBC resampling and quantization, using the decoded chroma envelope as a confidence gate. It requires `--chroma-out`, standard PAL/NTSC VHS-like color-under geometry, and encoded (not raw) luma. It can be combined with `--luma-fir-eq`. No FFT, additional chroma decode, temporal buffering, or nested worker pool is used. Filtering runs in the existing field workers. This experimental algorithm is not identical to the standalone Crosshatch Fix; quality and throughput must be benchmarked before adopting it.
