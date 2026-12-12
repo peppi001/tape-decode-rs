@@ -1,6 +1,9 @@
 #![cfg_attr(nightly_portable_simd, feature(portable_simd))]
 
 mod decode;
+pub mod crosshatch;
+mod manual_fir;
+pub use manual_fir::ManualFir;
 mod optimized;
 mod request;
 mod spec;

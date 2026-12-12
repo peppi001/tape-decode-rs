@@ -96,3 +96,50 @@ The tape-decode crate hosting the main decoder can be used as a library in your 
 ## License
 
 This project is based on vhs-decode, which is licensed under GPL-3.0. The Rust port is also licensed under GPL-3.0. See [COPYING](COPYING) for details.
+
+## Optional video restoration
+
+All switches are opt-in. The original decode path, embedded profiles and legacy
+chroma AGC are unchanged when restoration is not selected.
+
+```bash
+tape-decode decode \
+  --profile PAL_VHS_LP \
+  --frequency 40 --input-format flac \
+  --luma-fir-eq --legacy-chroma-agc \
+  --crosshatch pal --chroma-alignment --luma-deringing \
+  --luma-out output.tbc --chroma-out output_chroma.tbc \
+  --metadata-out output.tbc.json input.flac
+```
+
+Manual FIR uses the GUI identity-seed basis (0.250 us, -10% even, +10% odd).
+Override with `--fir-delay` (us), `--fir-even` and `--fir-odd` (percent).
+It uses the actual RF rate, rounds the delay to an integer sample (1..64),
+maintains unity DC and retains the existing analog/shelf filters. No extra
+per-block FFT. Chroma and sync filters are unchanged.
+
+Crosshatch presets: `pal`, `pal-extreme`, `ntsc`. The DSP is ported from
+peppi001/tape-decode-rs-gui commit 79906aa, ultimately vhs-crosshatch-fix
+15ea03d. Use `--crosshatch-settings '{"mix":0.8}'` to override factory values
+(mix, pal.bands, notch, spatial, temporal, fundamental, second; strengths 0..1).
+PAL default activates only 1.254 MHz (width 0.14 MHz, vertical center 0.25,
+width 0.035, strength 0.99, order 4, chroma gate 300/1500). Extreme and NTSC
+use the original factory settings at full strength. Crosshatch and chroma
+alignment require chroma output, and a matching PAL/NTSC geometry.
+
+Chroma Alignment defaults to -2.75 TBC samples, 0% color edge enhancement,
+0.6 us edge radius. Override `--chroma-shift`, `--chroma-edge-strength` (percent)
+and `--chroma-edge-radius` (us). Negative shift moves color left.
+Deringing presets: `--deringing-preset default|text-shadow|two-sided-text`.
+Use `--deringing-settings '{"strength":0.7,"radius":20}'` for JSON overrides.
+Defaults: strength 0.85, radius 20, edge_threshold 4000, detail_protection 0.5,
+auto_amplitude true, rebound_fraction 0.16, fine_text false, positive_strength
+0.35, negative_strength 0.85, rebound_delay 13, decay_length 28, pre_ringing
+false, pre_strength 0.70, pre_delay 12, pre_radius 24, overlap false.
+
+Post-TBC stages run after the serial/parallel decoder emits final-sequence
+fields: crosshatch on unshifted chroma, deringing, then chroma alignment.
+PAL Extreme keeps up to four past and four future fields, rejects duplicates
+and discontinuities, and flushes at EOF. The worker stitch compares uncorrected
+post-TBC fields, so restoration cannot influence stitch decisions. Field
+metadata and NTSC output phase are preserved. No DNR or adaptive sub-deemphasis.

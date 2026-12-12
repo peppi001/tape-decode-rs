@@ -1,4 +1,6 @@
 use std::fs::File;
+use std::collections::VecDeque;
+use tape_decode::crosshatch::{Config,Field,Stream};
 use std::io::{Seek, SeekFrom, Write};
 use std::time::Instant;
 
@@ -9,6 +11,8 @@ use crate::metadata::metadata_to_tbc;
 
 pub struct DecodeWriter {
     outfile_video: File,
+    restoration: Option<Stream>,
+    pending_metadata: VecDeque<Option<DecoderMetadata>>,
     outfile_chroma: Option<File>,
     /// JSON sidecar, kept open and rewritten incrementally: after every field the
     /// file on disk is a complete, valid document (see [`Self::write_writeable`]).
@@ -40,6 +44,8 @@ impl DecodeWriter {
         }
         Ok(Self {
             outfile_video: luma,
+            restoration: None,
+            pending_metadata: VecDeque::new(),
             outfile_chroma: chroma,
             json_file: metadata,
             json_field_end: FIELDS_OPEN.len() as u64,
@@ -49,20 +55,42 @@ impl DecodeWriter {
         })
     }
 
+    pub(crate) fn set_restoration(&mut self, config:Option<Config>) {
+        self.restoration=config.map(Stream::new);
+    }
+
     pub(crate) fn write_writeable(
         &mut self,
         field: &WriteableField,
         metadata: Option<&DecoderMetadata>,
     ) -> Result<()> {
-        match field.luma() {
-            LumaOutput::Encoded(values) => write_native_slice(&mut self.outfile_video, values)?,
-            LumaOutput::Raw(values) => write_native_slice(&mut self.outfile_video, values)?,
+        if let Some(stream)=self.restoration.as_mut() {
+            self.pending_metadata.push_back(metadata.cloned());
+            if let Some(out)=stream.push(Field::new(field.clone()))? {
+                let meta=self.pending_metadata.pop_front().context("missing restoration metadata")?;
+                self.write_picture(&out.inner,meta.as_ref(),Some(&out))?;
+            }
+            return Ok(());
+        }
+        self.write_picture(field,metadata,None)
+    }
+
+    fn write_picture(&mut self,field:&WriteableField,metadata:Option<&DecoderMetadata>,restored:Option<&Field>)->Result<()> {
+        if let Some(out)=restored {
+            write_native_slice(&mut self.outfile_video,out.luma())?;
+        } else {
+            match field.luma() {
+                LumaOutput::Encoded(values) => write_native_slice(&mut self.outfile_video, values)?,
+                LumaOutput::Raw(values) => write_native_slice(&mut self.outfile_video, values)?,
+            }
         }
         if let Some(outfile) = &mut self.outfile_chroma {
-            let chroma = field
-                .chroma_output()
-                .context("missing chroma output for chroma file")?;
-            write_native_slice(outfile, &chroma)?;
+            if let Some(out)=restored {
+                write_native_slice(outfile,out.chroma().context("missing restored chroma")?)?;
+            } else {
+                let chroma=field.chroma_output().context("missing chroma output for chroma file")?;
+                write_native_slice(outfile,&chroma)?;
+            }
         }
         let now = Instant::now();
         let start = self.first_field_write.get_or_insert(now);
@@ -111,6 +139,13 @@ impl DecodeWriter {
     }
 
     pub(crate) fn close(&mut self, metadata: Option<DecoderMetadata>) -> Result<()> {
+        if let Some(mut stream)=self.restoration.take(){
+            while let Some(out)=stream.pop(){
+                let meta=self.pending_metadata.pop_front().context("missing restoration metadata at EOF")?;
+                self.write_picture(&out.inner,meta.as_ref(),Some(&out))?;
+            }
+            anyhow::ensure!(self.pending_metadata.is_empty(),"unflushed restoration fields");
+        }
         let field_count = self.field_count;
         let elapsed = match (self.first_field_write, self.last_field_write) {
             (Some(first), Some(last)) => last.duration_since(first).as_secs_f64(),

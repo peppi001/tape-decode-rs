@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use anyhow::{bail, Context as _, Result};
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use tape_decode::{ManualFir,crosshatch::{self,ChromaSettings,DeringingSettings}};
 
 use crate::decode::{calibrate_secam_lo_trim, decode_all, decode_all_mt, MtParams};
 use crate::fields_match::{f32_msre, wrapped_u16_msre};
@@ -121,6 +122,12 @@ enum Command {
     Compare(CompareArgs),
 }
 
+#[derive(Clone,Copy,Debug,ValueEnum)]
+enum CliCrosshatch { Pal, PalExtreme, Ntsc }
+
+#[derive(Clone,Copy,Debug,ValueEnum)]
+enum CliDeringing { Default, TextShadow, TwoSidedText }
+
 #[derive(Args, Debug)]
 #[command(group(
     ArgGroup::new("profile_source")
@@ -158,6 +165,47 @@ struct DecodeArgs {
     /// Export raw f32 TBC luma.
     #[arg(long)]
     export_raw_tbc: bool,
+
+    /// Manual FIR correction (default delay 0.250 us, even -10%, odd +10%).
+    #[arg(long, conflicts_with = "export_raw_tbc")]
+    luma_fir_eq: bool,
+    /// Manual FIR delay in microseconds (0.025 to 2).
+    #[arg(long, requires="luma_fir_eq", default_value_t=0.250)]
+    fir_delay: f64,
+    /// Manual FIR even amplitude correction in percent (-25 to 25).
+    #[arg(long, requires="luma_fir_eq", default_value_t=-10.0, allow_negative_numbers=true)]
+    fir_even: f64,
+    /// Manual FIR odd phase correction in percent (-25 to 25).
+    #[arg(long, requires="luma_fir_eq", default_value_t=10.0, allow_negative_numbers=true)]
+    fir_odd: f64,
+
+    /// Crosshatch removal preset (requires decoded chroma).
+    #[arg(long, value_enum, requires="chroma_out", conflicts_with="export_raw_tbc")]
+    crosshatch: Option<CliCrosshatch>,
+    /// Optional JSON settings object overriding crosshatch factory values.
+    #[arg(long, requires="crosshatch")]
+    crosshatch_settings: Option<String>,
+    /// Align chroma horizontally, preserving carrier phase.
+    #[arg(long, requires="chroma_out", conflicts_with="export_raw_tbc")]
+    chroma_alignment: bool,
+    /// Horizontal chroma shift in TBC samples, negative moves left.
+    #[arg(long, requires="chroma_alignment", default_value_t=-2.75, allow_negative_numbers=true)]
+    chroma_shift: f64,
+    /// Color edge enhancement in percent.
+    #[arg(long, requires="chroma_alignment", default_value_t=0.0)]
+    chroma_edge_strength: f64,
+    /// Color edge enhancement radius in microseconds.
+    #[arg(long, requires="chroma_alignment", default_value_t=0.6)]
+    chroma_edge_radius: f64,
+    /// Edge-local luma deringing.
+    #[arg(long, conflicts_with="export_raw_tbc")]
+    luma_deringing: bool,
+    /// Deringing factory preset.
+    #[arg(long, value_enum, requires="luma_deringing")]
+    deringing_preset: Option<CliDeringing>,
+    /// Optional JSON object overriding individual deringing preset parameters.
+    #[arg(long, requires="luma_deringing")]
+    deringing_settings: Option<String>,
 
     /// Luma output path, or `-` to write to standard output.
     #[arg(long)]
@@ -380,6 +428,33 @@ pub fn run_cli() -> Result<()> {
     }
 }
 
+fn restoration_settings(cli:&DecodeArgs)->Result<(crosshatch::Settings,ChromaSettings,DeringingSettings)> {
+    let mut cross:crosshatch::Settings=match &cli.crosshatch_settings {
+        Some(s)=>serde_json::from_str(s).context("Invalid crosshatch settings JSON")?,
+        None=>Default::default(),
+    };
+    cross.preset=match cli.crosshatch {
+        None=>crosshatch::Preset::Off,Some(CliCrosshatch::Pal)=>crosshatch::Preset::PalDefault,
+        Some(CliCrosshatch::PalExtreme)=>crosshatch::Preset::PalExtreme,Some(CliCrosshatch::Ntsc)=>crosshatch::Preset::NtscDefault,
+    };
+    let chroma=ChromaSettings{enabled:cli.chroma_alignment,horizontal_shift:cli.chroma_shift,
+        edge_strength:cli.chroma_edge_strength/100.0,edge_radius_us:cli.chroma_edge_radius};
+    let mut y=DeringingSettings::default();
+    match cli.deringing_preset.unwrap_or(CliDeringing::Default) {
+        CliDeringing::Default=>{},
+        CliDeringing::TextShadow=>{y.fine_text=true;},
+        CliDeringing::TwoSidedText=>{y.fine_text=true;y.pre_ringing=true;y.overlap=true;},
+    }
+    if let Some(s)=&cli.deringing_settings {
+        let overrides:serde_json::Map<String,serde_json::Value>=serde_json::from_str(s).context("Invalid deringing settings JSON")?;
+        let mut obj=serde_json::to_value(y)?;
+        for (key,value) in overrides {obj[&key]=value;}
+        y=serde_json::from_value(obj)?;
+    }
+    y.enabled=cli.luma_deringing;
+    Ok((cross,chroma,y))
+}
+
 fn run_decode(cli: DecodeArgs) -> Result<()> {
     let filter = if cli.debug { "debug" } else { "info" };
     let _ = tracing_subscriber::fmt()
@@ -475,7 +550,18 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
         bail!("metadata output cannot be standard output");
     }
     // Every option is checked before an output file is created.
-    let mut spec = Arc::new(DecoderSpec::new(&request)?);
+    let fir=cli.luma_fir_eq.then_some(ManualFir{delay_us:cli.fir_delay,even_percent:cli.fir_even,odd_percent:cli.fir_odd});
+    let mut spec = Arc::new(DecoderSpec::new_with_manual_fir(&request,fir)?);
+    let (cross,chroma,deringing)=restoration_settings(&cli)?;
+    let restoration=crosshatch::Config::new(cross.clone(),chroma,deringing,&request,&spec)?;
+    if let Some(fir)=fir {
+        let (d,taps)=fir.coefficients(request.inputfreq)?;
+        tracing::info!("Manual FIR: {:?}; effective delay {:.6} us, {} taps",fir,d as f64/request.inputfreq,taps.len());
+    }
+    if cli.legacy_chroma_agc {tracing::info!("Legacy Chroma AGC enabled");}
+    if cli.crosshatch.is_some(){tracing::info!("Crosshatch: {}",serde_json::to_string(&cross)?);}
+    if cli.chroma_alignment{tracing::info!("Chroma Alignment: {}",serde_json::to_string(&chroma)?);}
+    if cli.luma_deringing{tracing::info!("Luma Deringing: {}",serde_json::to_string(&deringing)?);}
     if cli.chroma_out.is_some() && !spec.decodes_chroma() {
         bail!("--chroma-out: the profile is monochrome and decodes no chroma");
     }
@@ -539,6 +625,7 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
             .transpose()?;
 
     let mut writer = DecodeWriter::new(luma_out, chroma_out, metadata_out)?;
+    writer.set_restoration(restoration);
 
     if calibrate_secam {
         tracing::info!(
@@ -551,7 +638,7 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
         };
         let trim = calibrate_secam_lo_trim(
             &mut reader,
-            Arc::new(DecoderSpec::new(&calibration)?),
+            Arc::new(DecoderSpec::new_with_manual_fir(&calibration,fir)?),
             start_offset,
             SECAM_CALIBRATION_FIELDS,
         )?;
@@ -562,7 +649,7 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
                     "SECAM servo two-pass: converged LO trim {trim:.0} Hz, starting decode"
                 );
                 request.secam_lo_trim = Some(trim);
-                spec = Arc::new(DecoderSpec::new(&request)?);
+                spec = Arc::new(DecoderSpec::new_with_manual_fir(&request,fir)?);
             }
             None => tracing::warn!(
                 "SECAM servo two-pass: no usable carrier measurements, starting decode without a seeded trim"

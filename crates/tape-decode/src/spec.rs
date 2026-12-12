@@ -211,6 +211,14 @@ pub struct DecoderSpec {
 
 impl DecoderSpec {
     pub fn new(request: &DecodeRequest) -> Result<Self> {
+        Self::new_with_manual_fir(request, None)
+    }
+
+    /// Opt in to the manual luma correction without changing existing profiles.
+    pub fn new_with_manual_fir(request: &DecodeRequest, fir: Option<crate::ManualFir>) -> Result<Self> {
+        if fir.is_some() && request.rf_export_raw_tbc {
+            bail!("Manual FIR is incompatible with raw TBC export");
+        }
         let sys_params = &request.decode_profile.sys_params;
         let decoder_params = &request.decode_profile.decoder_params;
         let decode_options = &request.decode_profile.decode_options;
@@ -566,6 +574,13 @@ impl DecoderSpec {
             } else {
                 vec![Complex64::new(1.0, 0.0); blocklen / 2 + 1]
             };
+
+        let custom_video = if let Some(fir) = fir {
+            match fir.response(rf_freq, blocklen)? {
+                Some(response) => multiply(&custom_video, &response),
+                None => custom_video,
+            }
+        } else { custom_video };
 
         // Sync detection uses a fixed 0.5 MHz low-pass FIR so the delay and
         // coefficient response stay stable.
