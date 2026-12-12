@@ -104,6 +104,7 @@ impl Config {
         if !cross_active&&!chroma.active()&&!deringing.active(){return Ok(None)}
         ensure!(!request.rf_export_raw_tbc,"Post-TBC restoration requires encoded luma");
         if !cross_active { settings.preset=Preset::Off; }
+        ensure!(!request.decode_profile.decoder_params.is_composite_color,"Post-TBC restoration requires separate luma/chroma geometry");
         let sys=&request.decode_profile.sys_params;
         let system=match sys.color_system {ColorSystem::Pal=>System::PAL,ColorSystem::Ntsc=>System::NTSC,_=>anyhow::bail!("Post-TBC restoration requires PAL or NTSC")};
         ensure!(!(cross_active||chroma.active())||(spec.decodes_chroma()&&!request.skip_chroma),"Crosshatch and Chroma Alignment need decoded chroma");
@@ -217,6 +218,43 @@ mod tests {
         assert_eq!(ChromaSettings::default().horizontal_shift,-2.75);
         assert!(!ChromaSettings::default().enabled);
         assert!(!DeringingSettings::default().enabled);
+    }
+    fn test_field(g:&Geometry,seq:usize)->Field {
+        let info=crate::FieldInfoEntry{
+            is_first_field:seq%2==1,detected_first_field:seq%2==1,is_duplicate_field:false,
+            burst_start_line:0,sync_conf:100,seq_no:seq,disk_loc:seq as f32,file_loc:seq as u64*800001,
+            field_phase_id:1,vits_metrics:crate::VitsMetrics{w_snr:None,b_psnr:None},drop_outs:None,decode_faults:None,
+        };
+        let y=vec![30000;g.samples()];
+        let c=(0..g.samples()).map(|i|[40000,32767,25534,32767][(i%g.width)%4]).collect();
+        Field::new(WriteableField::restoration_test_field(info,y,Some(c)))
+    }
+    #[test]
+    fn stream_alignment_preserves_sequence_and_luma() {
+        let g=Geometry{system:System::PAL,width:1135,height:313,sample_rate:17734375.0,x0:185,x1:1107};
+        let cfg=Config{settings:Settings::default(),geometry:g.clone(),spf:800001,
+            chroma:ChromaSettings{enabled:true,..Default::default()},deringing:DeringingSettings::default()};
+        let mut s=Stream::new(cfg);
+        for seq in 1..=3 {
+            let input=test_field(&g,seq);
+            let original=input.luma().to_vec();
+            let out=s.push(input).unwrap().unwrap();
+            assert_eq!(out.inner.info.seq_no,seq);
+            assert_eq!(out.luma(),original);
+        }
+        assert!(s.is_empty());
+    }
+    #[test]
+    fn extreme_short_stream_flushes_every_field_in_order() {
+        let g=Geometry{system:System::PAL,width:1135,height:313,sample_rate:17734375.0,x0:185,x1:1107};
+        let cfg=Config{settings:Settings{preset:Preset::PalExtreme,..Default::default()},geometry:g.clone(),spf:800001,
+            chroma:ChromaSettings::default(),deringing:DeringingSettings::default()};
+        let mut s=Stream::new(cfg);
+        assert!(s.push(test_field(&g,1)).unwrap().is_none());
+        let out=s.pop().unwrap();
+        assert_eq!(out.inner.info.seq_no,1);
+        assert_eq!(out.luma().len(),g.samples());
+        assert!(s.is_empty());
     }
     // Independent NumPy/SciPy reference hash retained from the standalone
     // tests/filters.rs, not calculated from this implementation.

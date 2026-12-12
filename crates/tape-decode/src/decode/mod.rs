@@ -887,6 +887,10 @@ fn sequence_field_phase_id(first_field: bool, seq_no: usize) -> i64 {
 }
 
 impl WriteableField {
+    #[cfg(test)]
+    pub(crate) fn restoration_test_field(info:FieldInfoEntry,luma:Vec<u16>,chroma:Option<Vec<u16>>)->Self {
+        Self{info,picture:Arc::new(WriteablePicture{luma:LumaOutput::Encoded(luma),chroma}),field_phase_id_raw:None,color_framed:false}
+    }
     fn new(
         info: FieldInfoEntry,
         luma: LumaOutput,

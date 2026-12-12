@@ -121,7 +121,7 @@ mod edge_tests {
             let amp=2000.0+6000.0*(0.5+0.5*t.sin()/1.0_f64.sin());
             (32767.0+[amp,amp/2.0,-amp,-amp/2.0][x%4]).round() as u16
         }).collect();
-        let p=ChromaSettings{enabled:true,edge_strength:0.8,edge_radius_us:1.0,..Default::default()};
+        let p=ChromaSettings{enabled:true,horizontal_shift:0.0,edge_strength:0.8,edge_radius_us:1.0,..Default::default()};
         let out=correct(&c,&m,&g,p);
         let row=100*g.width;
         assert!(out[row+516]>c[row+516]);

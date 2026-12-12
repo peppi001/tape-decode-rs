@@ -448,7 +448,7 @@ fn restoration_settings(cli:&DecodeArgs)->Result<(crosshatch::Settings,ChromaSet
     if let Some(s)=&cli.deringing_settings {
         let overrides:serde_json::Map<String,serde_json::Value>=serde_json::from_str(s).context("Invalid deringing settings JSON")?;
         let mut obj=serde_json::to_value(y)?;
-        for (key,value) in overrides {obj[&key]=value;}
+        for (key,value) in overrides {obj[key.as_str()]=value;}
         y=serde_json::from_value(obj)?;
     }
     y.enabled=cli.luma_deringing;
@@ -1189,5 +1189,54 @@ fn report_json(candidate: &Path, total_errors: usize, errors: &[String], failed:
             eprintln!("  {error}");
         }
         *failed = true;
+    }
+}
+
+#[cfg(test)]
+mod restoration_cli_tests {
+    use super::*;
+    fn parse(extra:&[&str])->Result<DecodeArgs> {
+        let mut args=vec!["tape-decode","decode","--profile","PAL_VHS_LP","--luma-out","out.tbc","--chroma-out","out_chroma.tbc","input.flac"];
+        args.extend_from_slice(extra);
+        match Cli::try_parse_from(args)?.command {
+            Command::Decode(a)=>Ok(a),
+            _=>bail!("expected decode"),
+        }
+    }
+    #[test]
+    fn all_switches_are_opt_in() {
+        let a=parse(&[]).unwrap();
+        assert!(!a.luma_fir_eq&&!a.legacy_chroma_agc&&a.crosshatch.is_none()&&!a.chroma_alignment&&!a.luma_deringing);
+        let (c,ch,y)=restoration_settings(&a).unwrap();
+        assert_eq!(c.preset,crosshatch::Preset::Off);
+        assert!(!ch.active()&&!y.active());
+    }
+    #[test]
+    fn defaults_and_overrides_match_gui() {
+        let a=parse(&["--luma-fir-eq","--legacy-chroma-agc","--crosshatch","pal-extreme","--chroma-alignment","--luma-deringing"]).unwrap();
+        assert_eq!((a.fir_delay,a.fir_even,a.fir_odd),(0.250,-10.0,10.0));
+        let (c,ch,y)=restoration_settings(&a).unwrap();
+        assert_eq!(c.preset,crosshatch::Preset::PalExtreme);
+        assert_eq!(ch.horizontal_shift,-2.75);
+        assert_eq!(y.strength,0.85);
+        let a=parse(&["--luma-fir-eq","--fir-even","-12","--fir-odd","8","--crosshatch","pal","--crosshatch-settings",r#"{"mix":0.8}"#,"--chroma-alignment","--chroma-shift","-3","--luma-deringing","--deringing-preset","two-sided-text","--deringing-settings",r#"{"strength":0.7}"#]).unwrap();
+        let (c,ch,y)=restoration_settings(&a).unwrap();
+        assert_eq!(a.fir_even,-12.0);
+        assert_eq!(a.fir_odd,8.0);
+        assert_eq!(c.mix,0.8);
+        assert_eq!(ch.horizontal_shift,-3.0);
+        assert!(y.fine_text&&y.pre_ringing&&y.overlap);
+        assert_eq!(y.strength,0.7);
+        let a=parse(&["--crosshatch","ntsc"]).unwrap();
+        assert_eq!(restoration_settings(&a).unwrap().0.preset,crosshatch::Preset::NtscDefault);
+    }
+    #[test]
+    fn reject_invalid_options() {
+        assert!(parse(&["--crosshatch","unknown"]).is_err());
+        assert!(parse(&["--fir-even","-12"]).is_err());
+        assert!(parse(&["--chroma-shift","-3"]).is_err());
+        assert!(parse(&["--deringing-preset","text-shadow"]).is_err());
+        let a=parse(&["--luma-deringing","--deringing-settings",r#"{"unknown":true}"#]).unwrap();
+        assert!(restoration_settings(&a).is_err());
     }
 }
