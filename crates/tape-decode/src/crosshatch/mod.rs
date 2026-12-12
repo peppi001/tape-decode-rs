@@ -11,6 +11,7 @@ pub use settings::{PalBand,PalSettings};
 use anyhow::{ensure,Context,Result};
 use serde::{Deserialize,Serialize};
 use std::collections::VecDeque;
+use std::time::{Duration,Instant};
 use crate::{ColorSystem,DecodeRequest,DecoderSpec,LumaOutput,WriteableField};
 
 /// Holds the final-sequence field and optional corrected samples. The original
@@ -121,10 +122,19 @@ impl Config {
 enum Prepared {Bypass,Single(Vec<u16>),Extreme(pal::Prepared)}
 struct Entry {field:Field,meta:FieldMeta,prepared:Prepared}
 struct History {loc:u64,meta:FieldMeta,prepared:Prepared}
-pub struct Stream {config:Config,pending:VecDeque<Entry>,history:VecDeque<History>}
+#[derive(Default)]
+struct Timings {fields:usize, prepare:Duration, finish:Duration, deringing:Duration, chroma:Duration}
+pub struct Stream {config:Config,pending:VecDeque<Entry>,history:VecDeque<History>,timings:Timings}
 impl Stream {
-    pub fn new(config:Config)->Self {Self{config,pending:VecDeque::new(),history:VecDeque::new()}}
+    pub fn new(config:Config)->Self {Self{config,pending:VecDeque::new(),history:VecDeque::new(),timings:Timings::default()}}
     pub fn is_empty(&self)->bool {self.pending.is_empty()}
+    /// Average wall time spent in each restoration stage (not CPU time).
+    pub fn log_timings(&self) {
+        let t=&self.timings;
+        if t.fields==0{return;}
+        let ms=|d:Duration|d.as_secs_f64()*1000.0/t.fields as f64;
+        tracing::info!("Restoration timing ({} fields, ms/field): crosshatch prepare {:.3}, temporal/merge {:.3}, deringing {:.3}, chroma alignment {:.3}",t.fields,ms(t.prepare),ms(t.finish),ms(t.deringing),ms(t.chroma));
+    }
     pub fn push(&mut self,field:Field)->Result<Option<Field>> {
         let g=&self.config.geometry;let s=&self.config.settings;
         let y=field.luma();
@@ -136,6 +146,7 @@ impl Stream {
         let info=&field.inner.info;
         let meta=FieldMeta{is_first_field:info.is_first_field,is_duplicate_field:info.is_duplicate_field,
             dropouts:Dropouts{field_line:info.drop_outs.as_ref().map(|d|d.field_line.iter().map(|&v|v as usize).collect()).unwrap_or_default()}};
+        let began=Instant::now();
         let prepared=if s.preset==Preset::Off {Prepared::Bypass} else {
             // Validate above; crosshatch analysis always uses the unshifted C.
             let c=field.chroma().context("Crosshatch Remover received no chroma")?;
@@ -145,6 +156,7 @@ impl Stream {
             Preset::PalExtreme=>Prepared::Extreme(pal::prepare_with_strength(y,c,&meta,g,s.notch,s.spatial)),
             Preset::Off=>unreachable!(),
         })};
+        self.timings.prepare+=began.elapsed();
         self.pending.push_back(Entry{field,meta,prepared});
         if self.pending.len()>(if self.config.extreme(){4}else{0}) {Ok(self.pop())}else{Ok(None)}
     }
@@ -152,6 +164,7 @@ impl Stream {
         let Entry{mut field,meta,prepared}=self.pending.pop_front()?;
         let loc=field.inner.info.file_loc;
         let g=&self.config.geometry;let s=&self.config.settings;
+        let began=Instant::now();
         let mut out=match &prepared {
             Prepared::Bypass=>field.luma().to_vec(),
             Prepared::Single(y)=>y.clone(),
@@ -182,11 +195,14 @@ impl Stream {
         if s.preset!=Preset::Off && s.mix!=1.0 {
             for (v,&y) in out.iter_mut().zip(field.luma()) {*v=dsp::u16_round(y as f64+(*v as f64-y as f64)*s.mix);}
         }
+        self.timings.finish+=began.elapsed();
         // Same order as the standalone workflow: crosshatch then edge-local
         // luma deringing. Chroma alignment is independent and runs last,
         // so it never changes the chroma confidence used by crosshatch.
         if self.config.deringing.active(){
+            let began=Instant::now();
             out=deringing::correct(&out,&meta,g,self.config.deringing);
+            self.timings.deringing+=began.elapsed();
         }
         if s.preset!=Preset::Off || self.config.deringing.active(){
             field.set_corrected_luma(out);
@@ -194,7 +210,9 @@ impl Stream {
         if self.config.chroma.active(){
             // The input was validated in push(); it remains unchanged until now.
             if let Some(c)=field.chroma(){
+                let began=Instant::now();
                 let corrected=chroma_adjust::correct(c,&meta,g,self.config.chroma);
+                self.timings.chroma+=began.elapsed();
                 field.set_corrected_chroma(corrected);
             }
         }
@@ -202,6 +220,8 @@ impl Stream {
             self.history.push_back(History{loc,meta,prepared});
             if self.history.len()>4 {self.history.pop_front();}
         }
+        self.timings.fields+=1;
+        if self.timings.fields%500==0{self.log_timings();}
         Some(field)
     }
 }

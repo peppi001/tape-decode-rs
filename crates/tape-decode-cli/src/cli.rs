@@ -206,6 +206,9 @@ struct DecodeArgs {
     /// Optional JSON object overriding individual deringing preset parameters.
     #[arg(long, requires="luma_deringing")]
     deringing_settings: Option<String>,
+    /// Number of post-TBC restoration threads; 0 chooses a bounded pool from spare CPU capacity.
+    #[arg(long, default_value_t=0, value_parser=clap::value_parser!(u32).range(0..=256))]
+    restoration_threads: u32,
 
     /// Luma output path, or `-` to write to standard output.
     #[arg(long)]
@@ -630,7 +633,11 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
             .transpose()?;
 
     let mut writer = DecodeWriter::new(luma_out, chroma_out, metadata_out)?;
-    writer.set_restoration(restoration);
+    let available=std::thread::available_parallelism().map(|n|n.get()).unwrap_or(1);
+    let restoration_threads=if cli.restoration_threads==0 {
+        available.saturating_sub(cli.mt_threads.max(1)).clamp(1,8)
+    }else{cli.restoration_threads as usize};
+    writer.set_restoration(restoration,restoration_threads)?;
 
     if calibrate_secam {
         tracing::info!(

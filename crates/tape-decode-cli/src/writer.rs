@@ -2,14 +2,16 @@ use std::fs::File;
 use std::collections::VecDeque;
 use tape_decode::crosshatch::{Config,Field,Stream};
 use std::io::{Seek, SeekFrom, Write};
-use std::time::Instant;
+use std::time::{Duration,Instant};
+use std::sync::mpsc::{sync_channel,SyncSender,Receiver};
+use std::thread::{self,JoinHandle};
 
 use anyhow::{Context as _, Result};
 use tape_decode::{DecoderMetadata, LumaOutput, WriteableField};
 
 use crate::metadata::metadata_to_tbc;
 
-pub struct DecodeWriter {
+struct WriterCore {
     outfile_video: File,
     restoration: Option<Stream>,
     pending_metadata: VecDeque<Option<DecoderMetadata>>,
@@ -26,6 +28,105 @@ pub struct DecodeWriter {
     last_field_write: Option<Instant>,
 }
 
+// Restoration and file writes consume the final, already stitched sequence.
+// A bounded FIFO allows the stitcher to continue while the preceding field
+// is corrected. No correction is performed on speculative worker fields.
+enum WriteMessage {
+    Field(WriteableField,Option<DecoderMetadata>),
+    Close(Option<DecoderMetadata>),
+}
+enum WriterMode {
+    Direct(WriterCore),
+    Pipeline { tx:SyncSender<WriteMessage>, join:JoinHandle<Result<()>> },
+}
+pub struct DecodeWriter {
+    mode:Option<WriterMode>,
+    queue_wait:Duration,
+    queued_fields:usize,
+}
+impl DecodeWriter {
+    pub fn new(luma:File,chroma:Option<File>,metadata:Option<File>)->Result<Self> {
+        Ok(Self{mode:Some(WriterMode::Direct(WriterCore::new(luma,chroma,metadata)?)),
+            queue_wait:Duration::ZERO,queued_fields:0})
+    }
+    pub(crate) fn set_restoration(&mut self,config:Option<Config>,threads:usize)->Result<()> {
+        let Some(config)=config else {return Ok(());};
+        // Private Rayon pool: avoid launching a second full-machine-sized
+        // pool alongside the RF decoder's own worker threads.
+        let pool=rayon::ThreadPoolBuilder::new().num_threads(threads)
+            .thread_name(|i|format!("restoration-{i}")).build()?;
+        let Some(WriterMode::Direct(mut core))=self.mode.take() else {
+            anyhow::bail!("restoration writer already initialized");
+        };
+        core.restoration=Some(Stream::new(config));
+        const QUEUE_FIELDS:usize=8;
+        let (tx,rx)=sync_channel(QUEUE_FIELDS);
+        let join=thread::Builder::new().name("restoration-output".into()).spawn(move ||
+            pool.install(move || run_pipeline(core,rx)))?;
+        self.mode=Some(WriterMode::Pipeline{tx,join});
+        tracing::info!(threads,queue_fields=QUEUE_FIELDS,"Restoration output pipeline");
+        Ok(())
+    }
+    pub(crate) fn write_writeable(&mut self,field:&WriteableField,metadata:Option<&DecoderMetadata>)->Result<()> {
+        let sent=match self.mode.as_mut().context("output writer closed")? {
+            WriterMode::Direct(core)=>return core.write_writeable(field,metadata),
+            WriterMode::Pipeline{tx,..}=>{
+                let started=Instant::now();
+                let sent=tx.send(WriteMessage::Field(field.clone(),metadata.cloned()));
+                self.queue_wait+=started.elapsed();
+                self.queued_fields+=1;
+                sent
+            }
+        };
+        if sent.is_err(){
+            if let Some(WriterMode::Pipeline{tx,join})=self.mode.take(){
+                drop(tx);
+                join_pipeline(join)?;
+            }
+            anyhow::bail!("restoration output pipeline stopped unexpectedly");
+        }
+        Ok(())
+    }
+    pub(crate) fn close(&mut self,metadata:Option<DecoderMetadata>)->Result<()> {
+        match self.mode.take().context("output writer closed")? {
+            WriterMode::Direct(mut core)=>core.close(metadata),
+            WriterMode::Pipeline{tx,join}=>{
+                let sent=tx.send(WriteMessage::Close(metadata));
+                drop(tx);
+                join_pipeline(join)?;
+                sent.context("restoration output pipeline closed before EOF")?;
+                if self.queued_fields>0{
+                    tracing::info!("Restoration queue wait: {:.3} s ({:.3} ms/field over {} fields)",
+                        self.queue_wait.as_secs_f64(),self.queue_wait.as_secs_f64()*1000.0/self.queued_fields as f64,self.queued_fields);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+impl Drop for DecodeWriter {
+    fn drop(&mut self) {
+        // On an early RF/read error, disconnect the queue and join. Never
+        // leave a background writer racing file cleanup or process exit.
+        if let Some(WriterMode::Pipeline{tx,join})=self.mode.take(){
+            drop(tx);
+            let _=join.join();
+        }
+    }
+}
+fn join_pipeline(join:JoinHandle<Result<()>>)->Result<()> {
+    join.join().map_err(|_|anyhow::anyhow!("restoration output thread panicked"))?
+}
+fn run_pipeline(mut core:WriterCore,rx:Receiver<WriteMessage>)->Result<()> {
+    while let Ok(message)=rx.recv(){
+        match message {
+            WriteMessage::Field(field,metadata)=>core.write_writeable(&field,metadata.as_ref())?,
+            WriteMessage::Close(metadata)=>return core.close(metadata),
+        }
+    }
+    Ok(())
+}
+
 fn fps(field_count: usize, elapsed: f64) -> f64 {
     if elapsed > 0.0 {
         field_count as f64 / (elapsed * 2.0)
@@ -34,7 +135,7 @@ fn fps(field_count: usize, elapsed: f64) -> f64 {
     }
 }
 
-impl DecodeWriter {
+impl WriterCore {
     pub fn new(luma: File, chroma: Option<File>, mut metadata: Option<File>) -> Result<Self> {
         const FIELDS_OPEN: &[u8] = b"{\"fields\":[";
         if let Some(metadata) = metadata.as_mut() {
@@ -53,10 +154,6 @@ impl DecodeWriter {
             first_field_write: None,
             last_field_write: None,
         })
-    }
-
-    pub(crate) fn set_restoration(&mut self, config:Option<Config>) {
-        self.restoration=config.map(Stream::new);
     }
 
     pub(crate) fn write_writeable(
@@ -145,6 +242,7 @@ impl DecodeWriter {
                 self.write_picture(&out.inner,meta.as_ref(),Some(&out))?;
             }
             anyhow::ensure!(self.pending_metadata.is_empty(),"unflushed restoration fields");
+            stream.log_timings();
         }
         let field_count = self.field_count;
         let elapsed = match (self.first_field_write, self.last_field_write) {

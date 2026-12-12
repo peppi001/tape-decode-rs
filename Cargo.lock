@@ -676,6 +676,7 @@ dependencies = [
  "anyhow",
  "clap",
  "libc",
+ "rayon",
  "serde",
  "serde_json",
  "symphonia-bundle-flac",
