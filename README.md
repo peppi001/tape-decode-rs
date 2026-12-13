@@ -171,3 +171,16 @@ report per-stage wall time in ms/field and aggregate output queue wait. The
 chroma shift-only preset uses cached horizontal interpolation coordinates,
 with unchanged rounding, fades, boundaries and sample arithmetic. The
 restoration-disabled path remains synchronous, as before.
+
+### Upstream updates
+
+The fork's primary branch is `master`, with the restoration features integrated.
+The last known-good pre-merge build #32 is preserved on
+`archive/video-restoration-build-32`. Scheduled upstream synchronization is
+intentionally disabled. The historical legacy-chroma workflow is manual-only
+and targets its old legacy branch, not master.
+
+To update the primary branch in the future, fetch namazso/tape-decode-rs master,
+merge it into a temporary integration branch, resolve any conflicts, and run
+workspace tests and Linux/Windows/Debian builds before updating master.
+Never reset master to upstream or overwrite the restoration changes.
