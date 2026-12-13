@@ -179,7 +179,7 @@ struct DecodeArgs {
     #[arg(long, requires="luma_fir_eq", default_value_t=10.0, allow_negative_numbers=true)]
     fir_odd: f64,
 
-    /// Crosshatch removal preset (requires decoded chroma).
+    /// Crosshatch removal: fast pal/ntsc or full pal-extreme (requires decoded chroma).
     #[arg(long, value_enum, requires="chroma_out", conflicts_with="export_raw_tbc")]
     crosshatch: Option<CliCrosshatch>,
     /// Optional JSON settings object overriding crosshatch factory values.

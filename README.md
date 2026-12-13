@@ -118,14 +118,26 @@ It uses the actual RF rate, rounds the delay to an integer sample (1..64),
 maintains unity DC and retains the existing analog/shelf filters. No extra
 per-block FFT. Chroma and sync filters are unchanged.
 
-Crosshatch presets: `pal`, `pal-extreme`, `ntsc`. The DSP is ported from
-peppi001/tape-decode-rs-gui commit 79906aa, ultimately vhs-crosshatch-fix
-15ea03d. Use `--crosshatch-settings '{"mix":0.8}'` to override factory values
-(mix, pal.bands, notch, spatial, temporal, fundamental, second; strengths 0..1).
-PAL default activates only 1.254 MHz (width 0.14 MHz, vertical center 0.25,
-width 0.035, strength 0.99, order 4, chroma gate 300/1500). Extreme and NTSC
-use the original factory settings at full strength. Crosshatch and chroma
-alignment require chroma output, and a matching PAL/NTSC geometry.
+Crosshatch presets: `pal` and `ntsc` use the original single-field
+Fast Crosshatch DSP from feature/fast-crosshatch commit 62ec9a3 (no FFT).
+PAL uses 1.254 MHz, 140 kHz half-width, 0.25 cycles/line, strength 0.99.
+NTSC uses 40 MHz divided by the line period in microseconds (about 629.4 kHz)
+and its second harmonic, half-widths 140/150 kHz, line phases 0.25/0.5,
+strengths 0.85/0.90. Both use line radius 8, chroma threshold 300, ramp 1500,
+and maximum correction 2500 ADC codes. `pal-extreme` retains the full
+spatial/temporal DSP from the GUI (79906aa, ultimately vhs-crosshatch-fix
+15ea03d), unchanged.
+
+Use `--crosshatch-settings '{"mix":0.8}'` for overall strength, or
+`--crosshatch-settings '{"fast":{"max_correction":2000}}'` for fast-specific
+overrides (chroma_threshold, chroma_ramp, max_correction, optional bands).
+Each fast band takes center_hz, half_width_hz, line_phase (0.25 or 0.5),
+line_radius (even 2..12), strength (0..1). The old FFT-specific pal.bands
+overrides are rejected for fast presets; use fast.bands instead. NTSC
+fundamental and second scale the original band strengths when no custom
+fast.bands are specified. The notch/spatial/temporal strengths apply to
+pal-extreme only. Crosshatch and chroma alignment require chroma output
+and matching PAL/NTSC geometry; fast crosshatch requires VHS-like color-under.
 
 Chroma Alignment defaults to -2.75 TBC samples, 0% color edge enhancement,
 0.6 us edge radius. Override `--chroma-shift`, `--chroma-edge-strength` (percent)

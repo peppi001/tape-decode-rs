@@ -1,6 +1,9 @@
 //! In-memory adapter of the standalone crosshatch library at 15ea03d.
 //! Correction is after TBC, before either preview or export chroma decoding.
 mod dsp;
+mod fast;
+// Retain the former FFT presets only as numerical reference tests.
+#[cfg(test)]
 mod ntsc;
 mod pal;
 mod settings;
@@ -8,6 +11,7 @@ mod chroma_adjust;
 mod deringing;
 use dsp::Shape;
 pub use settings::{PalBand,PalSettings};
+pub use fast::{CrosshatchBand,CrosshatchParams};
 use anyhow::{ensure,Context,Result};
 use serde::{Deserialize,Serialize};
 use std::collections::VecDeque;
@@ -81,6 +85,7 @@ pub struct Settings {
     pub preset:Preset,
     pub mix:f64,
     pub pal:PalSettings,
+    pub fast:CrosshatchParams,
     pub notch:f64,
     pub spatial:f64,
     pub temporal:f64,
@@ -88,10 +93,10 @@ pub struct Settings {
     pub second:f64,
 }
 impl Default for Settings {
-    fn default()->Self {Self{preset:Preset::Off,mix:1.0,pal:PalSettings::default(),notch:1.0,spatial:1.0,temporal:1.0,fundamental:1.0,second:1.0}}
+    fn default()->Self {Self{preset:Preset::Off,mix:1.0,pal:PalSettings::default(),fast:CrosshatchParams::default(),notch:1.0,spatial:1.0,temporal:1.0,fundamental:1.0,second:1.0}}
 }
 #[derive(Clone)]
-pub struct Config {settings:Settings,geometry:Geometry,spf:u64,chroma:chroma_adjust::ChromaSettings,deringing:deringing::DeringingSettings}
+pub struct Config {settings:Settings,geometry:Geometry,spf:u64,chroma:chroma_adjust::ChromaSettings,deringing:deringing::DeringingSettings,fast:Option<std::sync::Arc<fast::CrosshatchPlan>>}
 impl Config {
     /// Validate options and geometry before opening output files.
     pub fn new(mut settings:Settings,chroma:ChromaSettings,deringing:DeringingSettings,request:&DecodeRequest,spec:&DecoderSpec)->Result<Option<Self>> {
@@ -115,7 +120,39 @@ impl Config {
         let x=|us:f64|->Result<usize>{Ok(usize::try_from((us*rate/1e6-1.4).round_ties_even() as i64)?)};
         let geometry=Geometry{system,width:sys.outlinelen,height:sys.frame_lines.line_count()/2+1,sample_rate:rate,x0:x(sys.active_video_us[0])?,x1:x(sys.active_video_us[1])?};
         geometry.validate()?;
-        Ok(Some(Self{settings,geometry,spf:spec.samples_per_field(),chroma,deringing}))
+        let fast=if matches!(settings.preset,Preset::PalDefault|Preset::NtscDefault) {
+            ensure!(settings.pal==PalSettings::default(),
+                "The old FFT pal.bands settings are not supported by fast crosshatch; use fast.bands");
+            ensure!(settings.notch==1.0&&settings.spatial==1.0&&settings.temporal==1.0,
+                "Notch, spatial and temporal strengths apply only to pal-extreme");
+            let carrier=request.decode_profile.decoder_params.color_under_carrier;
+            ensure!((600_000.0..=660_000.0).contains(&carrier),"Fast crosshatch requires a VHS-like color-under carrier");
+            let pal=system==System::PAL;
+            let mut params=settings.fast.clone();
+            if pal {
+                ensure!(settings.fundamental==1.0&&settings.second==1.0,
+                    "Fundamental and second strengths apply only to ntsc");
+            } else if params.bands.is_some() {
+                ensure!(settings.fundamental==1.0&&settings.second==1.0,
+                    "Use fast.bands strengths or NTSC fundamental/second multipliers, not both");
+            }
+            if params.bands.is_none() {
+                let mut bands=fast::default_bands(pal,sys.line_period);
+                if !pal {
+                    bands[0].strength*=settings.fundamental as f32;
+                    bands[1].strength*=settings.second as f32;
+                }
+                params.bands=Some(bands);
+            }
+            let plan=fast::CrosshatchPlan::new(geometry.width,rate,sys.line_period,pal,params.clone())?;
+            tracing::info!("Fast crosshatch (no FFT): {}",serde_json::to_string(&params)?);
+            plan.map(std::sync::Arc::new)
+        } else {
+            ensure!(settings.fast==CrosshatchParams::default(),
+                "Fast crosshatch settings apply only to pal and ntsc");
+            None
+        };
+        Ok(Some(Self{settings,geometry,spf:spec.samples_per_field(),chroma,deringing,fast}))
     }
     fn extreme(&self)->bool { self.settings.preset==Preset::PalExtreme }
 }
@@ -147,15 +184,23 @@ impl Stream {
         let meta=FieldMeta{is_first_field:info.is_first_field,is_duplicate_field:info.is_duplicate_field,
             dropouts:Dropouts{field_line:info.drop_outs.as_ref().map(|d|d.field_line.iter().map(|&v|v as usize).collect()).unwrap_or_default()}};
         let began=Instant::now();
-        let prepared=if s.preset==Preset::Off {Prepared::Bypass} else {
-            // Validate above; crosshatch analysis always uses the unshifted C.
-            let c=field.chroma().context("Crosshatch Remover received no chroma")?;
-            dsp::with_fft_gaussian(true,||match s.preset {
-            Preset::PalDefault=>Prepared::Single(pal::correct_detail(y,c,&meta,g,&s.pal).0),
-            Preset::NtscDefault=>Prepared::Single(ntsc::correct_with_strength(y,c,&meta,g,s.fundamental,s.second).0),
-            Preset::PalExtreme=>Prepared::Extreme(pal::prepare_with_strength(y,c,&meta,g,s.notch,s.spatial)),
-            Preset::Off=>unreachable!(),
-        })};
+        let prepared=match s.preset {
+            Preset::Off=>Prepared::Bypass,
+            Preset::PalDefault|Preset::NtscDefault=>{
+                // Exact historical fast algorithm; operate on final-sequence
+                // fields and unshifted chroma, before independent edge stages.
+                if let Some(plan)=&self.config.fast {
+                    let c=field.chroma().context("Fast crosshatch received no chroma")?;
+                    let mut out=y.to_vec();
+                    plan.apply(&mut out,c,g.x0,g.x1,info.drop_outs.as_ref());
+                    Prepared::Single(out)
+                } else {Prepared::Bypass}
+            },
+            Preset::PalExtreme=>{
+                let c=field.chroma().context("Crosshatch Remover received no chroma")?;
+                dsp::with_fft_gaussian(true,||Prepared::Extreme(pal::prepare_with_strength(y,c,&meta,g,s.notch,s.spatial)))
+            },
+        };
         self.timings.prepare+=began.elapsed();
         self.pending.push_back(Entry{field,meta,prepared});
         if self.pending.len()>(if self.config.extreme(){4}else{0}) {Ok(self.pop())}else{Ok(None)}
@@ -252,7 +297,7 @@ mod tests {
     #[test]
     fn stream_alignment_preserves_sequence_and_luma() {
         let g=Geometry{system:System::PAL,width:1135,height:313,sample_rate:17734375.0,x0:185,x1:1107};
-        let cfg=Config{settings:Settings::default(),geometry:g.clone(),spf:800001,
+        let cfg=Config{settings:Settings::default(),geometry:g.clone(),spf:800001,fast:None,
             chroma:ChromaSettings{enabled:true,..Default::default()},deringing:DeringingSettings::default()};
         let mut s=Stream::new(cfg);
         for seq in 1..=3 {
@@ -267,7 +312,7 @@ mod tests {
     #[test]
     fn extreme_short_stream_flushes_every_field_in_order() {
         let g=Geometry{system:System::PAL,width:1135,height:313,sample_rate:17734375.0,x0:185,x1:1107};
-        let cfg=Config{settings:Settings{preset:Preset::PalExtreme,..Default::default()},geometry:g.clone(),spf:800001,
+        let cfg=Config{settings:Settings{preset:Preset::PalExtreme,..Default::default()},geometry:g.clone(),spf:800001,fast:None,
             chroma:ChromaSettings::default(),deringing:DeringingSettings::default()};
         let mut s=Stream::new(cfg);
         assert!(s.push(test_field(&g,1)).unwrap().is_none());
@@ -275,6 +320,36 @@ mod tests {
         assert_eq!(out.inner.info.seq_no,1);
         assert_eq!(out.luma().len(),g.samples());
         assert!(s.is_empty());
+    }
+    #[test]
+    fn fast_presets_dispatch_to_original_algorithm() {
+        for (system,preset,rate,line_us,width,height,x0,x1) in [
+            (System::PAL,Preset::PalDefault,17734375.0,64.0,1135,313,185,1107),
+            (System::NTSC,Preset::NtscDefault,14318181.818,63.55555555555556,910,263,134,894),
+        ] {
+            let g=Geometry{system,width,height,sample_rate:rate,x0,x1};
+            let pal=system==System::PAL;
+            let frequency=if pal {1_254_000.0} else {40.0e6/line_us};
+            let y:Vec<u16>=(0..g.samples()).map(|i|{
+                let phase=std::f64::consts::TAU*(frequency*(i%width) as f64/rate+0.25*(i/width) as f64);
+                (30000.0+1000.0*phase.cos()).round() as u16
+            }).collect();
+            let c:Vec<u16>=(0..g.samples()).map(|i|[40000,32767,25534,32767][(i%width)%4]).collect();
+            let mut info=test_field(&g,1).inner.info;
+            info.drop_outs=Some(crate::DropOuts{field_line:vec![120],startx:vec![0],endx:vec![width]});
+            let plan=fast::CrosshatchPlan::new(width,rate,line_us,pal,Default::default()).unwrap().unwrap();
+            let mut expected=y.clone();
+            plan.apply(&mut expected,&c,x0,x1,info.drop_outs.as_ref());
+            assert_ne!(expected,y);
+            let cfg=Config{settings:Settings{preset,..Default::default()},geometry:g,spf:800001,
+                chroma:ChromaSettings::default(),deringing:DeringingSettings::default(),fast:Some(std::sync::Arc::new(plan))};
+            let mut stream=Stream::new(cfg);
+            let field=Field::new(WriteableField::restoration_test_field(info,y,Some(c.clone())));
+            let out=stream.push(field).unwrap().unwrap();
+            assert_eq!(out.luma(),expected);
+            assert_eq!(out.chroma().unwrap(),c.as_slice());
+            assert!(stream.is_empty());
+        }
     }
     // Independent NumPy/SciPy reference hash retained from the standalone
     // tests/filters.rs, not calculated from this implementation.
