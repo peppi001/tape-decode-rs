@@ -293,6 +293,10 @@ struct DecodeArgs {
     /// Also disables CTI to approximate that decoder version.
     #[arg(long)]
     legacy_chroma_agc: bool,
+    /// Use the May 2026 vhs-decode Butterworth final chroma band-pass instead of the FFT filter.
+    /// Independent of --legacy-chroma-agc; does not change burst timing or RF filtering.
+    #[arg(long, requires="chroma_out", conflicts_with="export_raw_tbc")]
+    legacy_chroma_iir: bool,
     /// Chroma transient improvement mix (color-under only); 0 disables it.
     #[arg(long, default_value_t = 1.0)]
     cti_mix: f32,
@@ -523,6 +527,7 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
         rf_secam_carrier_servo: cli.secam_servo_passes >= 1,
         secam_lo_trim: cli.secam_lo_trim,
         legacy_chroma_agc: cli.legacy_chroma_agc,
+        legacy_chroma_iir: cli.legacy_chroma_iir,
         cti_mix: cli.cti_mix,
         cti_width: cli.cti_width,
 
@@ -567,6 +572,7 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
         tracing::info!("Manual FIR: {:?}; effective delay {:.6} us, {} taps",fir,d as f64/request.inputfreq,taps.len());
     }
     if cli.legacy_chroma_agc {tracing::info!("Legacy Chroma AGC enabled");}
+    if cli.legacy_chroma_iir {tracing::info!("Legacy final chroma IIR enabled (fourth-order Butterworth, forward/backward SOS)");}
     if cli.crosshatch.is_some(){tracing::info!("Crosshatch: {}",serde_json::to_string(&cross)?);}
     if cli.chroma_alignment{tracing::info!("Chroma Alignment: {}",serde_json::to_string(&chroma)?);}
     if cli.luma_deringing{tracing::info!("Luma Deringing: {}",serde_json::to_string(&deringing)?);}
@@ -1218,7 +1224,7 @@ mod restoration_cli_tests {
     #[test]
     fn all_switches_are_opt_in() {
         let a=parse(&[]).unwrap();
-        assert!(!a.luma_fir_eq&&!a.legacy_chroma_agc&&a.crosshatch.is_none()&&!a.chroma_alignment&&!a.luma_deringing);
+        assert!(!a.luma_fir_eq&&!a.legacy_chroma_agc&&!a.legacy_chroma_iir&&a.crosshatch.is_none()&&!a.chroma_alignment&&!a.luma_deringing);
         let (c,ch,y)=restoration_settings(&a).unwrap();
         assert_eq!(c.preset,crosshatch::Preset::Off);
         assert!(!ch.active()&&!y.active());
@@ -1242,6 +1248,25 @@ mod restoration_cli_tests {
         assert_eq!(y.strength,0.7);
         let a=parse(&["--crosshatch","ntsc"]).unwrap();
         assert_eq!(restoration_settings(&a).unwrap().0.preset,crosshatch::Preset::NtscDefault);
+    }
+    #[test]
+    fn legacy_chroma_iir_is_independent_of_agc_and_cti() {
+        for (flags, agc, iir) in [
+            (vec![], false, false),
+            (vec!["--legacy-chroma-agc"], true, false),
+            (vec!["--legacy-chroma-iir"], false, true),
+            (vec!["--legacy-chroma-agc", "--legacy-chroma-iir"], true, true),
+        ] {
+            let a = parse(&flags).unwrap();
+            assert_eq!(a.legacy_chroma_agc, agc);
+            assert_eq!(a.legacy_chroma_iir, iir);
+            assert_eq!(a.cti_mix, 1.0);
+            assert!(!a.disable_burst_hsync);
+        }
+        assert!(Cli::try_parse_from([
+            "tape-decode", "decode", "--profile", "PAL_VHS_LP",
+            "--luma-out", "out.tbc", "--legacy-chroma-iir", "input.flac",
+        ]).is_err());
     }
     #[test]
     fn reject_invalid_options() {

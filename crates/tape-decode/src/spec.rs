@@ -736,7 +736,14 @@ impl DecoderSpec {
 
         // Post-TBC chroma filter at output sample rate (4fsc).
         let chroma_filter_final = chroma_bandpass_final(is_color_under)?;
-        let chroma_fft_filter = (is_color_under && secam_block_center_mhz.is_none()).then(|| {
+        // The existing SOS path is the May 2026 vhs-decode fourth-order
+        // Butterworth band-pass, applied forward and backward in decode/chroma.rs.
+        // Select it independently of legacy AGC and without changing burst lock.
+        let modern_chroma_filter = is_color_under && secam_block_center_mhz.is_none();
+        if request.legacy_chroma_iir && !modern_chroma_filter {
+            bail!("--legacy-chroma-iir requires a format using the final chroma FFT filter");
+        }
+        let chroma_fft_filter = (modern_chroma_filter && !request.legacy_chroma_iir).then(|| {
             let chroma_len = sys_params.outlinelen * (sys_params.frame_lines.line_count() / 2 + 1);
             ChromaFftFilter::new(chroma_len, sys_params.fsc_mhz * 1e6, color_under)
         });

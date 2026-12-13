@@ -184,3 +184,19 @@ To update the primary branch in the future, fetch namazso/tape-decode-rs master,
 merge it into a temporary integration branch, resolve any conflicts, and run
 workspace tests and Linux/Windows/Debian builds before updating master.
 Never reset master to upstream or overwrite the restoration changes.
+
+### Experimental final chroma IIR filter
+
+Use `--legacy-chroma-iir` to replace only the post-upconversion
+Super-Gaussian FFT filter with the existing fourth-order Butterworth
+forward/backward SOS band-pass, matching the May 2026 vhs-decode filter
+formula (reference commit `9d8af26f1417623345368b3c602829192a862c92`).
+The cutoffs are fsc minus 0.9 times the nominal color-under carrier and
+fsc plus 0.75 times that carrier. This is not a full legacy decoder.
+The RF filter, burst measurement, TBC, comb, AGC and CTI are unchanged
+by this switch. It requires chroma output and a format that normally uses
+the final chroma FFT filter. The default remains the modern FFT filter.
+
+For an isolated A/B test, keep all settings identical and add
+`--legacy-chroma-iir` to the second run. It is independent of
+`--legacy-chroma-agc`, which also disables CTI.
