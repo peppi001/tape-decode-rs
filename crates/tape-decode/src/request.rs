@@ -347,6 +347,9 @@ pub struct DecodeRequest {
     /// Use the sequential time-domain RF chroma band-pass and notches.
     #[serde(default)]
     pub legacy_chroma_rf_iir: bool,
+    /// Use the September 2025 PAL VHS two-candidate burst-vector track detector.
+    #[serde(default)]
+    pub legacy_chroma_track_phase: bool,
     /// Chroma transient improvement mix; 0 disables it.
     pub cti_mix: f32,
     /// Chroma transient improvement width in subcarrier cycles.

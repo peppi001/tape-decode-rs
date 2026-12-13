@@ -218,3 +218,7 @@ The modern FFT path remains the default.
 For an isolated A/B test keep both previous legacy switches and all other
 settings constant, then add only `--legacy-chroma-rf-iir` to the second run.
 This flag is independent of `--legacy-chroma-agc` and `--legacy-chroma-iir`.
+
+### Legacy PAL VHS track phase (experimental)
+
+`--legacy-chroma-track-phase` scores both fixed head rotations on every field using the September 2025 vhs-decode PAL burst-vector detector (reference `83fe29a2`). Each candidate is upconverted, Butterworth-filtered and burst-RMS-normalized before the score; the candidate search does not use comb filtering. The chosen sequence is then used by the normal output path. The current TBC, RF filter, output filter and AGC remain independently selectable. This is a diagnostic port, not a bit-identical recreation of the old decoder. Unlike the old detector's conditional rechecks, both candidates are evaluated on every field. PAL VHS chroma output only; incompatible with forced track phase and the modern optional mid-field track detection. Use `--disable-burst-hsync` to prevent the new burst sequence from affecting luma timing.

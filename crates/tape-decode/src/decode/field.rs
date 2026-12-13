@@ -424,6 +424,110 @@ fn get_phase_sequence(
     (chroma_rotation_index, phase_sequence)
 }
 
+/// September 2025 PAL track score: combine the two same-V-switch neighbours
+/// and the two opposite-V-switch neighbours before measuring the burst vector.
+/// Each input row contains only the RMS-normalized nominal burst window.
+fn legacy_pal_burst_score(rows: &[Vec<f64>], reference: &[(f32, f32)]) -> f64 {
+    let count = rows.len();
+    if count <= 32 || reference.is_empty() {
+        return 0.0;
+    }
+    let mut total = 0.0;
+    for row in 16..count - 16 {
+        let (mut bp, mut bq, mut bpo, mut bqo) = (0.0, 0.0, 0.0, 0.0);
+        for (x, &(sin, cos)) in reference.iter().enumerate() {
+            let same = (rows[row][x] - (rows[row - 2][x] + rows[row + 2][x]) * 0.5) * 0.5;
+            let opposite = (rows[row + 1][x] - rows[row - 1][x]) * 0.5;
+            bp += same * f64::from(sin);
+            bq += same * f64::from(cos);
+            bpo += opposite * f64::from(sin);
+            bqo += opposite * f64::from(cos);
+        }
+        let norm = ((bp - bqo).hypot(bq + bpo) / (2.0 * reference.len() as f64))
+            .max(10000.0 / 128.0);
+        total += norm;
+    }
+    total / (count - 32) as f64
+}
+
+/// Evaluate both fixed PAL head rotations over the full field, without a
+/// comb filter. Use the old RMS normalization and PAL burst-vector score,
+/// but retain raw burst measurements for the rest of the Rust decoder.
+fn legacy_pal_phase_sequence(
+    spec: &DecoderSpec,
+    field: &DecodedField,
+    chroma: &[f32],
+    heterodyne: &[Vec<f32>],
+    start_index: i64,
+    burst_area: (usize, usize),
+) -> (i64, Vec<PhaseSequenceEntry>) {
+    let width = field.outlinelen;
+    let rate = spec.tbc_sample_rate() / 1e6;
+    let nominal_start = (spec.sys_color_burst_us[0] * rate).floor() as usize;
+    let nominal_end = (spec.sys_color_burst_us[1] * rate).ceil() as usize;
+    let rms_start = nominal_start.saturating_sub(5);
+    let rms_end = (nominal_end + 10).min(width);
+    let reference = &spec.rf_fsc_wave[nominal_start..nominal_end];
+    let level = f64::from(spec.sys_burst_abs_ref.expect("PAL chroma burst reference"));
+    let rotations = spec.decoder_chroma_rotation.expect("PAL track rotations");
+    let evaluate = |index: i64| {
+        let rotation = rotations[index as usize];
+        let mut mixed = vec![0.0f32; chroma.len()];
+        for (row, (src, dst)) in chroma.chunks_exact(width)
+            .zip(mixed.chunks_exact_mut(width)).enumerate()
+        {
+            // The September implementation begins at phase zero on row zero.
+            let phase = (row as i64 * rotation).rem_euclid(4) as usize;
+            let wave = &heterodyne[phase][row * width..(row + 1) * width];
+            for ((out, &sample), &carrier) in dst.iter_mut().zip(src).zip(wave) {
+                *out = sample * carrier;
+            }
+        }
+        let filtered = sosfiltfilt_f32(&spec.chroma_filter_final, &mixed);
+        let mut rows = Vec::with_capacity(field.outlinecount);
+        let mut sequence = Vec::with_capacity(field.outlinecount);
+        for (row, line_number) in field.output_lines().enumerate() {
+            let start = row * width;
+            let line = &filtered[start..start + width];
+            let rms = (line[rms_start..rms_end].iter()
+                .map(|&v| f64::from(v).powi(2)).sum::<f64>()
+                / (rms_end - rms_start) as f64).sqrt();
+            let gain = if rms > 0.0 { level / rms } else { 1.0 };
+            rows.push(line[nominal_start..nominal_end].iter()
+                .map(|&v| f64::from(v) * gain).collect());
+            sequence.push(PhaseSequenceEntry {
+                line_number,
+                heterodyne_phase: (row as i64 * rotation).rem_euclid(4) as usize,
+                burst: demod_burst(&line[burst_area.0..burst_area.1],
+                    start + burst_area.0, &spec.rf_fsc_wave),
+            });
+        }
+        (legacy_pal_burst_score(&rows, reference), sequence)
+    };
+    let (score0, sequence0) = evaluate(0);
+    let (score1, sequence1) = evaluate(1);
+    let selected = if score0 > score1 { 0 } else if score1 > score0 { 1 } else { start_index.rem_euclid(2) };
+    tracing::debug!(score0, score1, selected, "Legacy PAL track phase");
+    ((selected + 1) % 2, if selected == 0 { sequence0 } else { sequence1 })
+}
+
+#[cfg(test)]
+mod legacy_pal_track_tests {
+    use super::legacy_pal_burst_score;
+
+    #[test]
+    fn coherent_two_line_inversion_scores_above_constant_burst() {
+        let reference = [(0.0, 1.0), (1.0, 0.0), (0.0, -1.0), (-1.0, 0.0)];
+        let constant = vec![vec![0.0, 5000.0, 0.0, -5000.0]; 64];
+        let coherent = (0..64).map(|row| {
+            let gain = if row % 4 < 2 { 1.0 } else { -1.0 };
+            constant[row].iter().map(|sample| sample * gain).collect()
+        }).collect::<Vec<Vec<f64>>>();
+        assert!(legacy_pal_burst_score(&coherent, &reference)
+            > legacy_pal_burst_score(&constant, &reference));
+    }
+}
+
 /// Locks the heterodyne to the field's bursts starting from the chroma
 /// track phase `start_index`, checking that index against the burst phase
 /// steps between lines. Returns the index the next field starts from and the
@@ -447,20 +551,19 @@ fn get_phase_rotation_sequence(
     let end = field.output_lines().end;
     let chroma_rotation = spec.decoder_chroma_rotation.map(|v| (v[0], v[1]));
     let is_ntsc = spec.color_system == ColorSystem::Ntsc;
-    let (mut next_index, mut phase_sequence) = get_phase_sequence(
-        spec,
-        field,
-        chroma,
-        chroma_heterodyne,
-        start_index,
-        burst_area,
-        TRACK_CHANGE_THRESHOLD,
-    );
+    let (mut next_index, mut phase_sequence) = if spec.legacy_chroma_track_phase {
+        legacy_pal_phase_sequence(spec, field, chroma, chroma_heterodyne, start_index, burst_area)
+    } else {
+        get_phase_sequence(
+            spec, field, chroma, chroma_heterodyne, start_index, burst_area,
+            TRACK_CHANGE_THRESHOLD,
+        )
+    };
 
     let burst_check_start = BURST_CHECK_SKIP_LINES;
     let burst_check_end = end as isize - BURST_CHECK_SKIP_LINES;
 
-    let flip_track_phase = if chroma_rotation.is_some() {
+    let flip_track_phase = if !spec.legacy_chroma_track_phase && chroma_rotation.is_some() {
         let mut delta_counts = [0usize; 4];
 
         for window in phase_sequence.windows(2) {
@@ -721,6 +824,8 @@ fn apply_burst_lock(
         field.chroma_carrier = carrier;
         field.chroma_heterodyne = Some(color_under_heterodyne(spec, carrier));
         chroma
+    } else if spec.legacy_chroma_track_phase {
+        downscale_raw_vec(field, &spec.sinc_lut, true, 0.0, None)
     } else {
         // The burst lock reads each line only as far past the burst as the
         // burst sits from the line start (see `get_upconverted_burst`).

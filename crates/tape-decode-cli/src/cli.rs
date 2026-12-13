@@ -301,6 +301,9 @@ struct DecodeArgs {
     /// Independent of final chroma IIR and AGC; may also affect burst-derived hsync.
     #[arg(long)]
     legacy_chroma_rf_iir: bool,
+    /// Use the September 2025 PAL VHS two-candidate burst-vector track detector.
+    #[arg(long, requires="chroma_out", conflicts_with_all=["export_raw_tbc", "detect_chroma_track_phase", "track_phase"])]
+    legacy_chroma_track_phase: bool,
     /// Chroma transient improvement mix (color-under only); 0 disables it.
     #[arg(long, default_value_t = 1.0)]
     cti_mix: f32,
@@ -533,6 +536,7 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
         legacy_chroma_agc: cli.legacy_chroma_agc,
         legacy_chroma_iir: cli.legacy_chroma_iir,
         legacy_chroma_rf_iir: cli.legacy_chroma_rf_iir,
+        legacy_chroma_track_phase: cli.legacy_chroma_track_phase,
         cti_mix: cli.cti_mix,
         cti_width: cli.cti_width,
 
@@ -579,6 +583,7 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
     if cli.legacy_chroma_agc {tracing::info!("Legacy Chroma AGC enabled");}
     if cli.legacy_chroma_iir {tracing::info!("Legacy final chroma IIR enabled (fourth-order Butterworth, forward/backward SOS)");}
     if cli.legacy_chroma_rf_iir {tracing::info!("Legacy RF chroma IIR enabled (sequential f64 forward/backward SOS)");}
+    if cli.legacy_chroma_track_phase {tracing::info!("Legacy PAL track detector enabled (two full-field burst-vector candidates)");}
     if cli.crosshatch.is_some(){tracing::info!("Crosshatch: {}",serde_json::to_string(&cross)?);}
     if cli.chroma_alignment{tracing::info!("Chroma Alignment: {}",serde_json::to_string(&chroma)?);}
     if cli.luma_deringing{tracing::info!("Luma Deringing: {}",serde_json::to_string(&deringing)?);}
@@ -1254,6 +1259,15 @@ mod restoration_cli_tests {
         assert_eq!(y.strength,0.7);
         let a=parse(&["--crosshatch","ntsc"]).unwrap();
         assert_eq!(restoration_settings(&a).unwrap().0.preset,crosshatch::Preset::NtscDefault);
+    }
+    #[test]
+    fn legacy_chroma_track_phase_is_opt_in() {
+        assert!(!parse(&[]).unwrap().legacy_chroma_track_phase);
+        let a = parse(&["--legacy-chroma-track-phase", "--legacy-chroma-agc", "--legacy-chroma-iir", "--disable-burst-hsync"]).unwrap();
+        assert!(a.legacy_chroma_track_phase && a.legacy_chroma_agc && a.legacy_chroma_iir);
+        assert!(a.disable_burst_hsync);
+        assert!(parse(&["--legacy-chroma-track-phase", "--detect-chroma-track-phase"]).is_err());
+        assert!(parse(&["--legacy-chroma-track-phase", "--track-phase", "0"]).is_err());
     }
     #[test]
     fn legacy_chroma_rf_iir_is_independent_of_final_filter_and_agc() {
