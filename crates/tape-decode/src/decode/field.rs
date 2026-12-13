@@ -424,6 +424,103 @@ fn get_phase_sequence(
     (chroma_rotation_index, phase_sequence)
 }
 
+/// PAL VHS has the same burst phase (against the continuous FSC reference)
+/// two output lines apart. The wrong head rotation reverses this relation:
+/// a 90 degree rotation error per line becomes 180 degrees over two lines.
+/// Use a signed, robust coherence score, not the adjacent-line quadrant
+/// histogram, which loses the distinction when alternating bursts are noisy.
+fn pal_two_line_coherence(sequence: &[PhaseSequenceEntry]) -> Option<f32> {
+    const EDGE_LINES: usize = 16;
+    const MIN_PAIRS: usize = 24;
+    if sequence.len() <= 2 * EDGE_LINES + 2 {
+        return None;
+    }
+    let interior = &sequence[EDGE_LINES..sequence.len() - EDGE_LINES];
+    let mut magnitudes: Vec<f32> = interior.iter()
+        .map(|entry| entry.burst.magnitude)
+        .filter(|&m| m.is_finite() && m > 0.0)
+        .collect();
+    if magnitudes.len() < MIN_PAIRS {
+        return None;
+    }
+    let floor = median_from_values(&mut magnitudes) * 0.5;
+    let reliable = |entry: &PhaseSequenceEntry| {
+        entry.burst.magnitude.is_finite()
+            && entry.burst.magnitude >= floor
+            && entry.burst.phase.is_finite()
+    };
+    let mut dots: Vec<f32> = interior.windows(3)
+        .filter_map(|window| {
+            let (a, b) = (&window[0], &window[2]);
+            (b.line_number == a.line_number + 2 && reliable(a) && reliable(b))
+                .then(|| (b.burst.phase - a.burst.phase).to_radians().cos())
+        })
+        .collect();
+    if dots.len() < MIN_PAIRS {
+        return None;
+    }
+    Some(median_from_values(&mut dots))
+}
+
+const PAL_LOCK_CONFIDENCE: f32 = 0.25;
+
+fn prefer_pal_alternate(primary: Option<f32>, alternate: Option<f32>) -> bool {
+    alternate.is_some_and(|score| {
+        score >= PAL_LOCK_CONFIDENCE
+            && score - primary.unwrap_or(-1.0) >= PAL_LOCK_CONFIDENCE
+    })
+}
+
+#[cfg(test)]
+mod pal_track_lock_tests {
+    use super::*;
+
+    fn sequence(wrong_head: bool) -> Vec<PhaseSequenceEntry> {
+        (0..100).map(|row| {
+            let swing = if row % 2 == 0 { 45.0_f32 } else { -45.0 };
+            let rotation = if wrong_head { row as f32 * 90.0 } else { 0.0 };
+            PhaseSequenceEntry {
+                line_number: row,
+                heterodyne_phase: 0,
+                burst: BurstMeasurement {
+                    phase: (350.0 + swing + row as f32 * 0.7 + rotation).rem_euclid(360.0),
+                    amplitude: 1.0,
+                    magnitude: 100.0,
+                    dc: 0.0,
+                },
+            }
+        }).collect()
+    }
+
+    #[test]
+    fn distinguishes_correct_and_wrong_pal_head() {
+        let good = pal_two_line_coherence(&sequence(false));
+        let bad = pal_two_line_coherence(&sequence(true));
+        assert!(good.unwrap() > 0.99);
+        assert!(bad.unwrap() < -0.99);
+        assert!(prefer_pal_alternate(bad, good));
+        assert!(!prefer_pal_alternate(good, bad));
+    }
+
+    #[test]
+    fn tolerates_weak_bursts_and_ignores_head_switch_edges() {
+        let mut lines = sequence(false);
+        for row in 0..lines.len() {
+            if row < 16 || row >= 84 || row % 7 == 0 {
+                lines[row].burst.phase = 180.0;
+                lines[row].burst.magnitude = 1.0;
+            }
+        }
+        assert!(pal_two_line_coherence(&lines).unwrap() > 0.99);
+        for line in &mut lines {
+            line.burst.magnitude = 0.0;
+        }
+        assert_eq!(pal_two_line_coherence(&lines), None);
+        assert!(!prefer_pal_alternate(None, None));
+        assert!(!prefer_pal_alternate(Some(0.1), Some(0.2)));
+    }
+}
+
 /// Locks the heterodyne to the field's bursts starting from the chroma
 /// track phase `start_index`, checking that index against the burst phase
 /// steps between lines. Returns the index the next field starts from and the
@@ -460,7 +557,30 @@ fn get_phase_rotation_sequence(
     let burst_check_start = BURST_CHECK_SKIP_LINES;
     let burst_check_end = end as isize - BURST_CHECK_SKIP_LINES;
 
-    let flip_track_phase = if chroma_rotation.is_some() {
+    // Only the PAL VHS rotation pair uses the two-line coherence detector.
+    // Preserve the established NTSC and other format paths.
+    let pal_vhs = spec.color_system == ColorSystem::Pal && chroma_rotation == Some((0, -1));
+    if pal_vhs {
+        let primary = pal_two_line_coherence(&phase_sequence);
+        // Usually the predicted alternating head already has high coherence.
+        // Measure the alternate only if the prediction is unconvincing.
+        if primary.is_none_or(|score| score < PAL_LOCK_CONFIDENCE) {
+            let alternate_start = (start_index + 1).rem_euclid(2);
+            let (alternate_next, alternate_sequence) = get_phase_sequence(
+                spec, field, chroma, chroma_heterodyne, alternate_start,
+                burst_area, TRACK_CHANGE_THRESHOLD,
+            );
+            let alternate = pal_two_line_coherence(&alternate_sequence);
+            let switch = prefer_pal_alternate(primary, alternate);
+            tracing::debug!(?primary, ?alternate, start_index, switch, "PAL VHS burst coherence");
+            if switch {
+                next_index = alternate_next;
+                phase_sequence = alternate_sequence;
+            }
+        }
+    }
+
+    let flip_track_phase = if !pal_vhs && chroma_rotation.is_some() {
         let mut delta_counts = [0usize; 4];
 
         for window in phase_sequence.windows(2) {
