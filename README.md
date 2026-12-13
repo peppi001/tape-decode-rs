@@ -200,3 +200,21 @@ the final chroma FFT filter. The default remains the modern FFT filter.
 For an isolated A/B test, keep all settings identical and add
 `--legacy-chroma-iir` to the second run. It is independent of
 `--legacy-chroma-agc`, which also disables CTI.
+
+### Experimental RF chroma IIR filter
+
+Use `--legacy-chroma-rf-iir` to replace the combined block-level RF chroma
+FFT gain with sequential double-precision forward/backward SOS filtering:
+profile-derived Butterworth band-pass, optional chroma audio notch, and
+optional video notch, in that order. This follows the RF filtering structure
+in May 2026 vhs-decode (reference commit `9d8af26f1417623345368b3c602829192a862c92`).
+It retains the current profile cutoffs, chroma offset, block trimming and
+downstream processing. It is not a full legacy decoder or a new filter design.
+The nominal zero-phase frequency response is unchanged; boundary handling
+and numerical precision differ. The burst channel also supplies hsync
+refinement, so timing may change indirectly. Luma RF filters are unchanged.
+The modern FFT path remains the default.
+
+For an isolated A/B test keep both previous legacy switches and all other
+settings constant, then add only `--legacy-chroma-rf-iir` to the second run.
+This flag is independent of `--legacy-chroma-agc` and `--legacy-chroma-iir`.

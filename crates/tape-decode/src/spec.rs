@@ -166,6 +166,9 @@ pub struct DecoderSpec {
     /// Zero-phase gain of the block-level burst chain over the unique block
     /// bins; `None` without chroma processing.
     pub(crate) chroma_burst_block_fft_gain: Option<Vec<f32>>,
+    /// Opt-in time-domain cascade: band-pass, audio notch, then video notch.
+    /// Keep stages separate so each gets its own filtfilt boundary handling.
+    pub(crate) chroma_burst_block_iir: Option<Vec<Vec<Sos<f64>>>>,
     pub(crate) chroma_filter_deemphasis: Option<Vec<Sos<f32>>>,
     pub(crate) chroma_filter_final: Vec<Sos<f32>>,
     // fsc-anchored field-wide band-pass of the upconverted chroma; the SECAM
@@ -702,22 +705,32 @@ impl DecoderSpec {
         } else {
             None
         };
-        // Combined zero-phase response of the block-level chroma burst chain
-        // (the burst bandpass plus the optional audio/video notches): each
-        // filtfilt transfer is the purely real |H|^2, so the whole chain
-        // collapses into one spectrum gain over the unique block bins.
-        let chroma_burst_block_fft_gain = rf_write_chroma
-            .then(|| -> Result<Vec<f32>> {
-                let burst_bandpass = butter_sos(
-                    "chroma_bpf",
-                    decoder_params.chroma_bpf_order,
-                    &[
-                        decoder_params.chroma_bpf_lower,
-                        decoder_params.chroma_bpf_upper,
-                    ],
-                    freq_hz,
-                    FilterBandType::Bandpass,
-                )?;
+        // Use the same profile-derived Butterworth coefficients in both paths.
+        // The legacy mode differs only in the numerical implementation and
+        // boundary conditions: sequential padded filtfilt rather than a
+        // combined circular zero-phase FFT response.
+        if request.legacy_chroma_rf_iir && !rf_write_chroma {
+            bail!("--legacy-chroma-rf-iir requires a color-under format");
+        }
+        let mut chroma_burst_block_fft_gain = None;
+        let mut chroma_burst_block_iir = None;
+        if rf_write_chroma {
+            let burst_bandpass = butter_sos(
+                "chroma_bpf",
+                decoder_params.chroma_bpf_order,
+                &[
+                    decoder_params.chroma_bpf_lower,
+                    decoder_params.chroma_bpf_upper,
+                ],
+                freq_hz,
+                FilterBandType::Bandpass,
+            )?;
+            if request.legacy_chroma_rf_iir {
+                let mut stages = vec![burst_bandpass];
+                stages.extend(chroma_filter_audio_notch);
+                stages.extend(chroma_filter_video_notch);
+                chroma_burst_block_iir = Some(stages);
+            } else {
                 let mut gain: Vec<f64> = sosfiltfft(&burst_bandpass, blocklen)[..blocklen / 2 + 1]
                     .iter()
                     .map(|h| h.norm_sqr())
@@ -730,9 +743,9 @@ impl DecoderSpec {
                         *bin *= h.norm_sqr();
                     }
                 }
-                Ok(store_real_filter(gain))
-            })
-            .transpose()?;
+                chroma_burst_block_fft_gain = Some(store_real_filter(gain));
+            }
+        }
 
         // Post-TBC chroma filter at output sample rate (4fsc).
         let chroma_filter_final = chroma_bandpass_final(is_color_under)?;
@@ -906,6 +919,7 @@ impl DecoderSpec {
             cti_width: request.cti_width,
 
             chroma_burst_block_fft_gain,
+            chroma_burst_block_iir,
             chroma_filter_deemphasis: chroma_filter_deemphasis.map(store_sos_filter),
             chroma_filter_final: store_sos_filter(chroma_filter_final),
             chroma_fft_filter,

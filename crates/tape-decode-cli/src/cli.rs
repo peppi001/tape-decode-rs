@@ -297,6 +297,10 @@ struct DecodeArgs {
     /// Independent of --legacy-chroma-agc; does not change burst timing or RF filtering.
     #[arg(long, requires="chroma_out", conflicts_with="export_raw_tbc")]
     legacy_chroma_iir: bool,
+    /// Use the legacy sequential forward/backward RF chroma filter chain instead of the combined FFT gain.
+    /// Independent of final chroma IIR and AGC; may also affect burst-derived hsync.
+    #[arg(long)]
+    legacy_chroma_rf_iir: bool,
     /// Chroma transient improvement mix (color-under only); 0 disables it.
     #[arg(long, default_value_t = 1.0)]
     cti_mix: f32,
@@ -528,6 +532,7 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
         secam_lo_trim: cli.secam_lo_trim,
         legacy_chroma_agc: cli.legacy_chroma_agc,
         legacy_chroma_iir: cli.legacy_chroma_iir,
+        legacy_chroma_rf_iir: cli.legacy_chroma_rf_iir,
         cti_mix: cli.cti_mix,
         cti_width: cli.cti_width,
 
@@ -573,6 +578,7 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
     }
     if cli.legacy_chroma_agc {tracing::info!("Legacy Chroma AGC enabled");}
     if cli.legacy_chroma_iir {tracing::info!("Legacy final chroma IIR enabled (fourth-order Butterworth, forward/backward SOS)");}
+    if cli.legacy_chroma_rf_iir {tracing::info!("Legacy RF chroma IIR enabled (sequential f64 forward/backward SOS)");}
     if cli.crosshatch.is_some(){tracing::info!("Crosshatch: {}",serde_json::to_string(&cross)?);}
     if cli.chroma_alignment{tracing::info!("Chroma Alignment: {}",serde_json::to_string(&chroma)?);}
     if cli.luma_deringing{tracing::info!("Luma Deringing: {}",serde_json::to_string(&deringing)?);}
@@ -1224,7 +1230,7 @@ mod restoration_cli_tests {
     #[test]
     fn all_switches_are_opt_in() {
         let a=parse(&[]).unwrap();
-        assert!(!a.luma_fir_eq&&!a.legacy_chroma_agc&&!a.legacy_chroma_iir&&a.crosshatch.is_none()&&!a.chroma_alignment&&!a.luma_deringing);
+        assert!(!a.luma_fir_eq&&!a.legacy_chroma_agc&&!a.legacy_chroma_iir&&!a.legacy_chroma_rf_iir&&a.crosshatch.is_none()&&!a.chroma_alignment&&!a.luma_deringing);
         let (c,ch,y)=restoration_settings(&a).unwrap();
         assert_eq!(c.preset,crosshatch::Preset::Off);
         assert!(!ch.active()&&!y.active());
@@ -1248,6 +1254,17 @@ mod restoration_cli_tests {
         assert_eq!(y.strength,0.7);
         let a=parse(&["--crosshatch","ntsc"]).unwrap();
         assert_eq!(restoration_settings(&a).unwrap().0.preset,crosshatch::Preset::NtscDefault);
+    }
+    #[test]
+    fn legacy_chroma_rf_iir_is_independent_of_final_filter_and_agc() {
+        let a = parse(&["--legacy-chroma-rf-iir"]).unwrap();
+        assert!(a.legacy_chroma_rf_iir);
+        assert!(!a.legacy_chroma_iir && !a.legacy_chroma_agc);
+        assert_eq!(a.cti_mix, 1.0);
+        assert!(!a.disable_burst_hsync);
+        let a = parse(&["--legacy-chroma-agc", "--legacy-chroma-iir", "--legacy-chroma-rf-iir"]).unwrap();
+        assert!(a.legacy_chroma_rf_iir && a.legacy_chroma_iir && a.legacy_chroma_agc);
+        assert!(!parse(&["--legacy-chroma-agc", "--legacy-chroma-iir"]).unwrap().legacy_chroma_rf_iir);
     }
     #[test]
     fn legacy_chroma_iir_is_independent_of_agc_and_cti() {

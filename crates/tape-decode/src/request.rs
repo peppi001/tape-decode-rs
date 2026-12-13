@@ -344,6 +344,9 @@ pub struct DecodeRequest {
     /// Use the pre-FFT Butterworth final chroma band-pass.
     #[serde(default)]
     pub legacy_chroma_iir: bool,
+    /// Use the sequential time-domain RF chroma band-pass and notches.
+    #[serde(default)]
+    pub legacy_chroma_rf_iir: bool,
     /// Chroma transient improvement mix; 0 disables it.
     pub cti_mix: f32,
     /// Chroma transient improvement width in subcarrier cycles.

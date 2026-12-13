@@ -241,6 +241,30 @@ fn ediff1d_complex_to_begin_zero(values: &[Complex32]) -> Vec<Complex32> {
     out
 }
 
+/// Run the legacy RF chroma filter stages independently, in reference order.
+fn legacy_rf_chroma_filter(stages: &[Vec<Sos<f64>>], input: &[f32]) -> Vec<f32> {
+    use sci_rs::signal::filter::sosfiltfilt_dyn;
+    let mut filtered: Vec<f64> = input.iter().map(|&sample| f64::from(sample)).collect();
+    for stage in stages {
+        filtered = sosfiltfilt_dyn(filtered.iter().copied(), stage);
+    }
+    filtered.into_iter().map(|sample| sample as f32).collect()
+}
+
+#[cfg(test)]
+mod legacy_rf_chroma_tests {
+    use super::*;
+
+    #[test]
+    fn sequential_rf_filter_preserves_identity_and_block_length() {
+        let input: Vec<f32> = (0..256).map(|i| (i as f32 * 0.1).sin()).collect();
+        let identity = Sos::new([1.0_f64, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        let filtered = legacy_rf_chroma_filter(&[vec![identity], vec![identity]], &input);
+        assert_eq!(filtered.len(), input.len());
+        assert!(filtered.iter().zip(&input).all(|(&a, &b)| (a - b).abs() < 1e-6));
+    }
+}
+
 pub(crate) fn decode_video_block(rawdata: &[f32], spec: &DecoderSpec, out: &mut VideoChannels) {
     assert_eq!(rawdata.len(), BLOCKSIZE, "a block is decoded whole");
     // The whole RF conditioning chain works on the unique half spectrum; the
@@ -252,13 +276,19 @@ pub(crate) fn decode_video_block(rawdata: &[f32], spec: &DecoderSpec, out: &mut 
     // The color-under burst channel is the raw RF through the zero-phase
     // burst chain, a real gain on the spectrum just taken, applied before the
     // RF filters below rewrite that spectrum in place.
-    if let Some(gain) = &spec.chroma_burst_block_fft_gain {
+    let filtered_chroma = if let Some(stages) = &spec.chroma_burst_block_iir {
+        Some(legacy_rf_chroma_filter(stages, rawdata))
+    } else if let Some(gain) = &spec.chroma_burst_block_fft_gain {
         let spectrum = indata_fft
             .iter()
             .zip(gain)
             .map(|(&bin, &gain)| bin * gain)
             .collect();
-        let filtered = irfft_owned_f32(spectrum, None, spec.fft_block_c2r_f32.as_ref());
+        Some(irfft_owned_f32(spectrum, None, spec.fft_block_c2r_f32.as_ref()))
+    } else {
+        None
+    };
+    if let Some(filtered) = filtered_chroma {
         let burst = shift_chroma_and_remove_dc(filtered, spec.chroma_offset());
         out.demod_burst
             .extend_from_slice(slice_vec(&burst, BLOCKCUT, BLOCKCUT_END, "chroma"));
