@@ -166,11 +166,11 @@ struct DecodeArgs {
     #[arg(long)]
     export_raw_tbc: bool,
 
-    /// Manual FIR correction (default delay 0.250 us, even -10%, odd +10%).
+    /// Manual FIR correction (default target delay 0.260 us, even -10%, odd +10%).
     #[arg(long, conflicts_with = "export_raw_tbc")]
     luma_fir_eq: bool,
     /// Manual FIR delay in microseconds (0.025 to 2).
-    #[arg(long, requires="luma_fir_eq", default_value_t=0.250)]
+    #[arg(long, requires="luma_fir_eq", default_value_t=ManualFir::DEFAULT_DELAY_US)]
     fir_delay: f64,
     /// Manual FIR even amplitude correction in percent (-25 to 25).
     #[arg(long, requires="luma_fir_eq", default_value_t=-10.0, allow_negative_numbers=true)]
@@ -1227,7 +1227,7 @@ mod restoration_cli_tests {
     fn defaults_and_overrides_match_gui() {
         let a=parse(&["--luma-fir-eq","--legacy-chroma-agc","--crosshatch","pal-extreme","--chroma-alignment","--luma-deringing"]).unwrap();
         assert!(a.legacy_chroma_agc);
-        assert_eq!((a.fir_delay,a.fir_even,a.fir_odd),(0.250,-10.0,10.0));
+        assert_eq!((a.fir_delay,a.fir_even,a.fir_odd),(0.260,-10.0,10.0));
         let (c,ch,y)=restoration_settings(&a).unwrap();
         assert_eq!(c.preset,crosshatch::Preset::PalExtreme);
         assert_eq!(ch.horizontal_shift,-2.75);

@@ -112,7 +112,10 @@ tape-decode decode \
   --metadata-out output.tbc.json input.flac
 ```
 
-Manual FIR uses the GUI identity-seed basis (0.250 us, -10% even, +10% odd).
+Manual FIR uses the identity-seed basis (0.260 us target, -10% even, +10% odd).
+The default delay rounds to 10 samples at 40 MSPS and 5 samples at
+17.8977273 MSPS, matching the proven manual settings of 0.250 us and
+0.280 us respectively. Explicit --fir-delay values retain their original meaning.
 Override with `--fir-delay` (us), `--fir-even` and `--fir-odd` (percent).
 It uses the actual RF rate, rounds the delay to an integer sample (1..64),
 maintains unity DC and retains the existing analog/shelf filters. No extra

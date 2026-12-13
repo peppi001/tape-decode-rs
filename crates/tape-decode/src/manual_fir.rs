@@ -11,11 +11,14 @@ pub struct ManualFir {
 
 impl Default for ManualFir {
     fn default() -> Self {
-        Self { delay_us: 0.250, even_percent: -10.0, odd_percent: 10.0 }
+        Self { delay_us: Self::DEFAULT_DELAY_US, even_percent: -10.0, odd_percent: 10.0 }
     }
 }
 
 impl ManualFir {
+    /// Target delay chosen to retain the proven 40 MSPS and 17.8977273 MSPS integer offsets.
+    pub const DEFAULT_DELAY_US: f64 = 0.260;
+
     pub fn coefficients(self, rate_mhz: f64) -> Result<(usize, Vec<f64>)> {
         ensure!((2.0..=1000.0).contains(&rate_mhz), "Invalid FIR RF sample rate");
         ensure!((0.025..=2.0).contains(&self.delay_us), "FIR delay must be 0.025 to 2 us");
@@ -60,8 +63,8 @@ impl ManualFir {
 mod tests {
     use super::*;
     #[test]
-    fn preferred_values_match_gui() {
-        for (rate, delay) in [(40.0,10),(17.8977273,4),(28.6363636,7)] {
+    fn preferred_values_match_tested_rates() {
+        for (rate, delay) in [(40.0,10),(17.8977273,5),(28.6363636,7),(14.3181818,4)] {
             let (d,t) = ManualFir::default().coefficients(rate).unwrap();
             assert_eq!(d,delay);
             assert_eq!(t.len(),2*d+1);
@@ -69,6 +72,19 @@ mod tests {
             assert!(t.iter().enumerate().all(|(i,&v)|i==0||i==d||v==0.0));
             assert!((t.iter().sum::<f64>()-1.0).abs()<1e-12);
         }
+    }
+    #[test]
+    fn default_response_matches_proven_manual_delays() {
+        let n=crate::decode::BLOCKSIZE;
+        for (rate, manual_delay) in [(40.0,0.250),(17.8977273,0.280)] {
+            let automatic=ManualFir::default();
+            let manual=ManualFir{delay_us:manual_delay,..automatic};
+            assert_eq!(automatic.coefficients(rate).unwrap(),manual.coefficients(rate).unwrap());
+            assert_eq!(automatic.response(rate,n).unwrap(),manual.response(rate,n).unwrap());
+        }
+        let explicit=ManualFir{delay_us:0.250,..Default::default()};
+        assert_eq!(explicit.coefficients(17.8977273).unwrap().0,4);
+        assert_ne!(explicit.response(17.8977273,n).unwrap(),ManualFir::default().response(17.8977273,n).unwrap());
     }
     #[test]
     fn rejects_invalid_and_skips_identity() {
