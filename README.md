@@ -99,14 +99,16 @@ This project is based on vhs-decode, which is licensed under GPL-3.0. The Rust p
 
 ## Optional video restoration
 
-All switches are opt-in. The original decode path, embedded profiles and legacy
-chroma AGC are unchanged when restoration is not selected.
+All restoration switches are opt-in. The corrected PAL chroma gain and
+track-phase selection are part of the standard decoder path and do not require
+any additional switches. Existing command lines should omit the removed
+`--legacy-chroma-agc` option.
 
 ```bash
 tape-decode decode \
   --profile PAL_VHS_LP \
   --frequency 40 --input-format flac \
-  --luma-fir-eq --legacy-chroma-agc \
+  --luma-fir-eq \
   --crosshatch pal --chroma-alignment --luma-deringing \
   --luma-out output.tbc --chroma-out output_chroma.tbc \
   --metadata-out output.tbc.json input.flac
@@ -177,8 +179,8 @@ restoration-disabled path remains synchronous, as before.
 The fork's primary branch is `master`, with the restoration features integrated.
 The last known-good pre-merge build #32 is preserved on
 `archive/video-restoration-build-32`. Scheduled upstream synchronization is
-intentionally disabled. The historical legacy-chroma workflow is manual-only
-and targets its old legacy branch, not master.
+intentionally disabled. The previous experimental decoder remains available in
+its historical branches; the primary branch uses the corrected PAL chroma path.
 
 To update the primary branch in the future, fetch namazso/tape-decode-rs master,
 merge it into a temporary integration branch, resolve any conflicts, and run

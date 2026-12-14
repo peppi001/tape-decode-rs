@@ -289,10 +289,6 @@ struct DecodeArgs {
     /// Seed the SECAM chroma conversion LO trim in Hz (e.g. a converged servo value from a previous run) so it applies from the first field; with --secam-servo-passes 0 it is a fixed trim (ME-SECAM only).
     #[arg(long, value_name = "HZ", allow_negative_numbers = true)]
     secam_lo_trim: Option<f64>,
-    /// Use the pre-July-17 vhs-decode per-line burst-RMS chroma AGC.
-    /// Also disables CTI to approximate that decoder version.
-    #[arg(long)]
-    legacy_chroma_agc: bool,
     /// Chroma transient improvement mix (color-under only); 0 disables it.
     #[arg(long, default_value_t = 1.0)]
     cti_mix: f32,
@@ -522,7 +518,6 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
         rf_disable_phase_correction: cli.disable_phase_correction,
         rf_secam_carrier_servo: cli.secam_servo_passes >= 1,
         secam_lo_trim: cli.secam_lo_trim,
-        legacy_chroma_agc: cli.legacy_chroma_agc,
         cti_mix: cli.cti_mix,
         cti_width: cli.cti_width,
 
@@ -566,7 +561,6 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
         let (d,taps)=fir.coefficients(request.inputfreq)?;
         tracing::info!("Manual FIR: {:?}; effective delay {:.6} us, {} taps",fir,d as f64/request.inputfreq,taps.len());
     }
-    if cli.legacy_chroma_agc {tracing::info!("Legacy Chroma AGC enabled");}
     if cli.crosshatch.is_some(){tracing::info!("Crosshatch: {}",serde_json::to_string(&cross)?);}
     if cli.chroma_alignment{tracing::info!("Chroma Alignment: {}",serde_json::to_string(&chroma)?);}
     if cli.luma_deringing{tracing::info!("Luma Deringing: {}",serde_json::to_string(&deringing)?);}
@@ -1218,15 +1212,14 @@ mod restoration_cli_tests {
     #[test]
     fn all_switches_are_opt_in() {
         let a=parse(&[]).unwrap();
-        assert!(!a.luma_fir_eq&&!a.legacy_chroma_agc&&a.crosshatch.is_none()&&!a.chroma_alignment&&!a.luma_deringing);
+        assert!(!a.luma_fir_eq&&a.crosshatch.is_none()&&!a.chroma_alignment&&!a.luma_deringing);
         let (c,ch,y)=restoration_settings(&a).unwrap();
         assert_eq!(c.preset,crosshatch::Preset::Off);
         assert!(!ch.active()&&!y.active());
     }
     #[test]
     fn defaults_and_overrides_match_gui() {
-        let a=parse(&["--luma-fir-eq","--legacy-chroma-agc","--crosshatch","pal-extreme","--chroma-alignment","--luma-deringing"]).unwrap();
-        assert!(a.legacy_chroma_agc);
+        let a=parse(&["--luma-fir-eq","--crosshatch","pal-extreme","--chroma-alignment","--luma-deringing"]).unwrap();
         assert_eq!((a.fir_delay,a.fir_even,a.fir_odd),(0.260,-10.0,10.0));
         let (c,ch,y)=restoration_settings(&a).unwrap();
         assert_eq!(c.preset,crosshatch::Preset::PalExtreme);
