@@ -430,7 +430,9 @@ fn process_chroma_internal(
     field: &mut DecodedField,
     spec: &DecoderSpec,
     mut conversion_lo: Option<&mut ConversionLoState>,
+    debug_origin: u64,
 ) -> Vec<u16> {
+    let debug_dir = chroma_debug::field_dir(spec, field, debug_origin);
     let burst_start_line = field.burst_start_line();
     if burst_start_line == -1 {
         return vec![ZERO_LEVEL; field.outlinecount * field.outlinelen];
@@ -444,6 +446,10 @@ fn process_chroma_internal(
         0.0
     };
     let mut chroma = downscale_raw_vec(field, &spec.sinc_lut, true, shift, None);
+    if let Some(dir) = &debug_dir {
+        chroma_debug::output_info(dir, field, spec, shift);
+        chroma_debug::samples(dir, "01_tbc_under.f32le", &chroma);
+    }
     if let Some(lo) = conversion_lo
         .as_deref_mut()
         .filter(|_| spec.rf_secam_carrier_servo)
@@ -487,8 +493,29 @@ fn process_chroma_internal(
         let chroma_heterodyne = secam_heterodyne
             .as_deref()
             .unwrap_or_else(|| field.heterodyne(spec));
+        if let Some(dir) = &debug_dir {
+            let rotations = spec.decoder_chroma_rotation.expect("PAL VHS rotations");
+            for (index, rotation) in rotations.into_iter().enumerate() {
+                let mut candidate = phase_sequence.to_vec();
+                for (row, entry) in candidate.iter_mut().enumerate() {
+                    entry.heterodyne_phase = ((row as i64 + 1) * rotation).rem_euclid(4) as usize;
+                }
+                let mixed = upconvert_chroma(&chroma, field, &candidate, chroma_heterodyne);
+                let mut filtered = match &spec.chroma_fft_filter {
+                    Some(filter) => filter.apply(&mixed),
+                    None => sosfiltfilt_f32(&spec.chroma_filter_final, &mixed),
+                };
+                if let Some(sos) = spec.chroma_filter_deemphasis.as_ref() {
+                    filtered = sosfilt_f32(sos, &filtered);
+                }
+                chroma_debug::samples(dir, &format!("candidate_{index}_precomb.f32le"), &filtered);
+            }
+        }
         upconvert_chroma(&chroma, field, phase_sequence, chroma_heterodyne)
     };
+    if let Some(dir) = &debug_dir {
+        chroma_debug::samples(dir, "02_selected_mixed.f32le", &uphet);
+    }
 
     // Keeps the difference product of the mix, at the subcarrier, and
     // rejects the sum product. ME-SECAM has no FFT mask: its restored block
@@ -505,11 +532,17 @@ fn process_chroma_internal(
         uphet = sosfilt_f32(sos, &uphet);
     }
 
+    if let Some(dir) = &debug_dir {
+        chroma_debug::samples(dir, "03_precomb.f32le", &uphet);
+    }
     if !spec.rf_disable_comb {
         let line_distance = if is_ntsc { 1 } else { 2 };
         comb_c(&mut uphet, field.outlinelen, line_distance);
     }
 
+    if let Some(dir) = &debug_dir {
+        chroma_debug::samples(dir, "04_postcomb.f32le", &uphet);
+    }
     let burst_abs_ref = spec
         .sys_burst_abs_ref
         .expect("chroma output without burst_abs_ref");
@@ -535,6 +568,9 @@ fn process_chroma_internal(
         )
     };
 
+    if let Some(dir) = &debug_dir {
+        chroma_debug::samples(dir, "05_postagc.f32le", &uphet);
+    }
     tracing::debug!(noise_floor, "chroma noise floor");
 
     if spec.cti_mix != 0.0 {
@@ -547,6 +583,9 @@ fn process_chroma_internal(
         );
     }
 
+    if let Some(dir) = &debug_dir {
+        chroma_debug::samples(dir, "06_postcti.f32le", &uphet);
+    }
     encode_chroma(&uphet)
 }
 
@@ -554,11 +593,12 @@ pub(crate) fn decode_chroma(
     field: &mut DecodedField,
     spec: &DecoderSpec,
     conversion_lo: Option<&mut ConversionLoState>,
+    debug_origin: u64,
 ) -> Option<Vec<u16>> {
     if spec.color_system == ColorSystem::Monochrome || !spec.chroma_output {
         return None;
     }
-    Some(process_chroma_internal(field, spec, conversion_lo))
+    Some(process_chroma_internal(field, spec, conversion_lo, debug_origin))
 }
 
 /// Analytic signal of `data` (its Hilbert transform as the imaginary part)

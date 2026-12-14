@@ -293,6 +293,9 @@ struct DecodeArgs {
     /// Also disables CTI to approximate that decoder version.
     #[arg(long)]
     legacy_chroma_agc: bool,
+    /// Dump PAL VHS intermediate chroma signals and burst-lock data to a new or empty directory.
+    #[arg(long, value_name = "DIR", requires = "chroma_out", conflicts_with = "export_raw_tbc")]
+    chroma_debug_dir: Option<PathBuf>,
     /// Chroma transient improvement mix (color-under only); 0 disables it.
     #[arg(long, default_value_t = 1.0)]
     cti_mix: f32,
@@ -523,6 +526,7 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
         rf_secam_carrier_servo: cli.secam_servo_passes >= 1,
         secam_lo_trim: cli.secam_lo_trim,
         legacy_chroma_agc: cli.legacy_chroma_agc,
+        chroma_debug_dir: cli.chroma_debug_dir.clone(),
         cti_mix: cli.cti_mix,
         cti_width: cli.cti_width,
 
@@ -565,6 +569,13 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
     if let Some(fir)=fir {
         let (d,taps)=fir.coefficients(request.inputfreq)?;
         tracing::info!("Manual FIR: {:?}; effective delay {:.6} us, {} taps",fir,d as f64/request.inputfreq,taps.len());
+    }
+    if let Some(dir) = &cli.chroma_debug_dir {
+        std::fs::create_dir_all(dir).with_context(|| format!("Creating chroma diagnostic directory {}", dir.display()))?;
+        if std::fs::read_dir(dir)?.next().is_some() {
+            bail!("--chroma-debug-dir must be new or empty: {}", dir.display());
+        }
+        tracing::info!(path = %dir.display(), "PAL chroma diagnostic dumps enabled (large files)");
     }
     if cli.legacy_chroma_agc {tracing::info!("Legacy Chroma AGC enabled");}
     if cli.crosshatch.is_some(){tracing::info!("Crosshatch: {}",serde_json::to_string(&cross)?);}
@@ -1222,6 +1233,17 @@ mod restoration_cli_tests {
         let (c,ch,y)=restoration_settings(&a).unwrap();
         assert_eq!(c.preset,crosshatch::Preset::Off);
         assert!(!ch.active()&&!y.active());
+    }
+    #[test]
+    fn chroma_debug_directory_is_opt_in() {
+        assert!(parse(&[]).unwrap().chroma_debug_dir.is_none());
+        let a = parse(&["--chroma-debug-dir", "diagnostics"]).unwrap();
+        assert_eq!(a.chroma_debug_dir, Some(PathBuf::from("diagnostics")));
+        assert!(!a.legacy_chroma_agc && !a.no_comb && !a.disable_burst_hsync);
+        assert!(Cli::try_parse_from([
+            "tape-decode", "decode", "--profile", "PAL_VHS_LP",
+            "--luma-out", "out.tbc", "--chroma-debug-dir", "diagnostics", "input.flac",
+        ]).is_err());
     }
     #[test]
     fn defaults_and_overrides_match_gui() {

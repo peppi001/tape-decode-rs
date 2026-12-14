@@ -160,6 +160,7 @@ pub struct DecoderSpec {
     pub(crate) rf_secam_carrier_servo: bool,
     pub(crate) secam_lo_trim: Option<f64>,
     pub(crate) legacy_chroma_agc: bool,
+    pub(crate) chroma_debug_dir: Option<std::path::PathBuf>,
     pub(crate) cti_mix: f32,
     pub(crate) cti_width: u32,
 
@@ -375,6 +376,12 @@ impl DecoderSpec {
         // color-under format; only producing the chroma output is optional.
         let rf_write_chroma = is_color_under;
         let chroma_output = rf_write_chroma && !request.skip_chroma;
+        if request.chroma_debug_dir.is_some()
+            && (!chroma_output || rf_color_system != ColorSystem::Pal
+                || decoder_params.chroma_rotation != Some([0, -1]))
+        {
+            bail!("--chroma-debug-dir requires PAL VHS chroma output with [0, -1] rotation");
+        }
         if chroma_output && sys_params.burst_abs_ref.is_none() {
             bail!("chroma output requires the format's burst_abs_ref");
         }
@@ -895,6 +902,7 @@ impl DecoderSpec {
             rf_secam_carrier_servo,
             secam_lo_trim: request.secam_lo_trim,
             legacy_chroma_agc: request.legacy_chroma_agc,
+            chroma_debug_dir: request.chroma_debug_dir.clone(),
             cti_mix,
             cti_width: request.cti_width,
 

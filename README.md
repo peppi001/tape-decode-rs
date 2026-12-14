@@ -184,3 +184,22 @@ To update the primary branch in the future, fetch namazso/tape-decode-rs master,
 merge it into a temporary integration branch, resolve any conflicts, and run
 workspace tests and Linux/Windows/Debian builds before updating master.
 Never reset master to upstream or overwrite the restoration changes.
+
+### PAL VHS chroma pipeline diagnostics (development)
+
+Add `--chroma-debug-dir chroma_debug` to an otherwise unchanged PAL VHS decode command. Use a new or empty directory. This option only records diagnostic data; it does not change head selection, TBC, filtering, AGC or the normal TBC outputs. Keep the same thread count and decoder settings as the problematic run. Overlapping multithreaded decoders are separated by their initial input offset (`decoder_<origin>/field_<readloc>/`); use `output_info.csv`'s rounded `fileLoc` to match the output metadata. Overlap fields may have been discarded by the output stitcher.
+
+Each binary is headerless little-endian float32 in output row-major order with the geometry in `output_info.csv`. The lock input has zero-filled line tails unless AFC is enabled. `lock_summary.csv` records starting/next track, quadrant counts and two-line coherence; `lock_lines.csv` contains the selected and both fixed-candidate burst measurements and pre-lock line locations. `output_lines.csv` records the line locations after burst timing refinement.
+
+| File | Stage |
+| --- | --- |
+| 00_lock_input.f32le | Actual burst-lock TBC input before timing refinement |
+| 01_tbc_under.f32le | Full color-under TBC used for picture chroma |
+| 02_selected_mixed.f32le | Selected heterodyne, before final chroma filtering |
+| 03_precomb.f32le | Final band-pass and deemphasis output |
+| 04_postcomb.f32le | Comb output (same as precomb if disabled) |
+| 05_postagc.f32le | AGC output |
+| 06_postcti.f32le | Final float signal before unsigned 16-bit encoding |
+| candidate_0_precomb.f32le / candidate_1_precomb.f32le | Both fixed track rotations with the current final filter, before comb/AGC |
+
+Diagnostic candidates use the same first-row phase convention as the current detector. They are never substituted into the actual output. Dumps require about 12.8 MB per PAL field plus overlap fields; reserve several GB even for a short clip. Diagnostic I/O failures are logged and do not silently change the decode. ZIP the directory after decoding; split by decoder folder or field ranges if needed.

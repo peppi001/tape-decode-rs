@@ -741,6 +741,27 @@ fn apply_burst_lock(
         (burst_start, burst_end),
         prev_burst_start_line,
     );
+    if let Some(dir) = chroma_debug::field_dir(spec, field, inter_field_state.debug_origin) {
+        let candidate = |index: i64| {
+            let rotation = spec.decoder_chroma_rotation.expect("PAL VHS rotations")[index as usize];
+            field.output_lines().enumerate().map(|(row, line_number)| {
+                let phase = ((row as i64 + 1) * rotation).rem_euclid(4) as usize;
+                PhaseSequenceEntry {
+                    line_number,
+                    heterodyne_phase: phase,
+                    burst: get_upconverted_burst(
+                        field, &chroma, field.heterodyne(spec), &spec.chroma_filter_final,
+                        phase, (burst_start, burst_end), &spec.rf_fsc_wave, line_number,
+                    ),
+                }
+            }).collect::<Vec<_>>()
+        };
+        let candidates = [candidate(0), candidate(1)];
+        chroma_debug::lock(&dir, field, &burst_lock, &candidates,
+            inter_field_state.track_phase, next_track_phase);
+        // The lock's actual input is only a prefix of each line unless AFC is enabled.
+        chroma_debug::samples(&dir, "00_lock_input.f32le", &chroma);
+    }
     inter_field_state.track_phase = next_track_phase;
     field.burst_lock = Some(burst_lock);
 }

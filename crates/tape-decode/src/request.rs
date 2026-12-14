@@ -341,6 +341,9 @@ pub struct DecodeRequest {
     /// Reproduce the pre-July-17 vhs-decode chroma AGC using per-line burst RMS.
     #[serde(default)]
     pub legacy_chroma_agc: bool,
+    /// Optional directory for non-invasive PAL VHS chroma diagnostic dumps.
+    #[serde(default)]
+    pub chroma_debug_dir: Option<std::path::PathBuf>,
     /// Chroma transient improvement mix; 0 disables it.
     pub cti_mix: f32,
     /// Chroma transient improvement width in subcarrier cycles.

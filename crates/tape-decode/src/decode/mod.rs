@@ -16,6 +16,7 @@ use sci_rs::signal::filter::design::Sos;
 use serde::{Deserialize, Serialize};
 
 mod chroma;
+mod chroma_debug;
 mod demodblock;
 mod dropouts;
 mod field;
@@ -745,6 +746,8 @@ struct PrevFieldState {
 
 #[derive(Clone)]
 struct InterFieldState {
+    /// Initial decoder offset, used to separate overlapping diagnostic runs.
+    debug_origin: u64,
     prev_first_hsync_readloc: i64,
     prev_first_hsync_loc: f64,
     prev_first_hsync_diff: f64,
@@ -760,6 +763,7 @@ struct InterFieldState {
 impl InterFieldState {
     fn new(spec: &DecoderSpec) -> Self {
         Self {
+            debug_origin: 0,
             prev_first_hsync_readloc: -1,
             prev_first_hsync_loc: -1.0,
             prev_first_hsync_diff: -1.0,
@@ -1219,7 +1223,8 @@ pub struct Decoder {
 
 impl Decoder {
     pub fn new(spec: Arc<DecoderSpec>, fdoffset: u64) -> Self {
-        let inter_field_state = InterFieldState::new(&spec);
+        let mut inter_field_state = InterFieldState::new(&spec);
+        inter_field_state.debug_origin = fdoffset;
         let conversion_lo = spec
             .chroma_phase_continuous()
             .then(|| ConversionLoState::new(&spec));
@@ -1441,7 +1446,7 @@ impl Decoder {
                         });
 
                         picture_chroma =
-                            decode_chroma(&mut field_obj, &self.spec, self.conversion_lo.as_mut());
+                            decode_chroma(&mut field_obj, &self.spec, self.conversion_lo.as_mut(), self.inter_field_state.debug_origin);
 
                         field_done = true;
                     }
