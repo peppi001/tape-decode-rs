@@ -1,0 +1,79 @@
+name: Publish tested PAL chroma release
+
+on:
+  push:
+    branches:
+      - release/pal-chroma-2026-12-14
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: peppi001/tape-decode-rs
+      TARGET_SHA: 18691c92acdec7e8e8c2c6c9cecb2be5c4b44d51
+      RELEASE_TAG: fork-2026.12.14
+    steps:
+      - name: Verify tested commit and successful builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/branches/master" --jq .commit.sha)" = "$TARGET_SHA"
+          for run_id in 49379103947 49379104000; do
+            test "$(gh api "repos/$GH_REPO/actions/runs/$run_id" --jq .head_sha)" = "$TARGET_SHA"
+            test "$(gh api "repos/$GH_REPO/actions/runs/$run_id" --jq .conclusion)" = success
+          done
+      - name: Download validated build artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p assets
+          gh run download 49379103947 --name windows --dir assets
+          gh run download 49379103947 --name windows-aarch64 --dir assets
+          gh run download 49379103947 --name linux --dir assets
+          gh run download 49379103947 --name linux-aarch64 --dir assets
+          gh run download 49379104000 --name debian12 --dir assets
+          for file in windows.7z windows-aarch64.7z linux.tar.xz linux-aarch64.tar.xz debian12.tar.xz; do
+            test -s "assets/$file"
+          done
+          cd assets
+          sha256sum windows.7z windows-aarch64.7z linux.tar.xz linux-aarch64.tar.xz debian12.tar.xz > SHA256SUMS.txt
+      - name: Publish release from validated artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release tag already exists; refusing to overwrite it."
+            exit 1
+          fi
+          cat > release-notes.md <<'EOF'
+          ## PAL chroma pipeline update
+
+          - Integrate corrected PAL color-under burst gain calibration and track-phase selection.
+          - Remove the superseded `--legacy-chroma-agc` option. The corrected gain path is enabled automatically.
+          - Preserve manual FIR, PAL/PAL Extreme/NTSC crosshatch removal, chroma alignment, luma deringing, and the ordered restoration pipeline.
+
+          ## Validation
+
+          Workspace regression tests and Windows, Oracle Linux 8, and Debian 12 builds passed. Manual decoding of PAL VHS LP test material was successful.
+
+          ## Downloads
+
+          - `windows.7z`: Windows x86-64, CPU levels v1-v4 and Alder Lake
+          - `windows-aarch64.7z`: Windows ARM64
+          - `linux.tar.xz`: Linux x86-64
+          - `linux-aarch64.tar.xz`: Linux ARM64
+          - `debian12.tar.xz`: Debian 12 x86-64
+          - `SHA256SUMS.txt`: archive checksums
+
+          These archives are the original successful build artifacts, not rebuilt binaries.
+
+          Source commit: `18691c92acdec7e8e8c2c6c9cecb2be5c4b44d51`.
+
+          Build results: [Windows/Linux and tests](https://github.com/peppi001/tape-decode-rs/actions/runs/49379103947), [Debian 12](https://github.com/peppi001/tape-decode-rs/actions/runs/49379104000).
+          EOF
+          gh release create "$RELEASE_TAG" assets/* --target "$TARGET_SHA" --title "PAL chroma pipeline update (2026-12-14)" --notes-file release-notes.md
