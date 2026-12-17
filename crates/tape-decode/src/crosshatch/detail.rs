@@ -231,23 +231,16 @@ pub(super) fn protect_spatial_edges(
 }
 
 pub(super) fn protect_spatial_edges32(
-    base: &[f32],
+    correction: &[f32],
     spatial: &mut [f32],
     meta: &FieldMeta,
     g: &Geometry,
 ) {
     let s = g.shape();
-    let correction: Vec<f32> = base
-        .par_iter()
-        .with_min_len(parallel_min_len().max(8*s.w))
-        .zip(spatial.par_iter().with_min_len(parallel_min_len().max(8*s.w)))
-        .map(|(&b, &v)| b - v)
-        .collect();
     if correction.iter().all(|&v| v == 0.0) {
         return;
     }
-    let low = gaussian_reflect(&correction, s, CORRECTION_SIGMA_Y, true);
-    drop(correction);
+    let low = gaussian_reflect(correction, s, CORRECTION_SIGMA_Y, true);
     let gate = edge_gate32(spatial, s);
     let (top, bottom) = g.bounds();
     spatial
@@ -264,8 +257,8 @@ pub(super) fn protect_spatial_edges32(
             for x in g.x0 + 1..g.x1 {
                 // Do not leak a neighboring row's correction into a pixel
                 // which the spatial stage left untouched.
-                if base[start + x] != dst[x] {
-                    dst[x] += (low[start + x] * gate[start + x]) as f32;
+                if correction[start + x] != 0.0 {
+                    dst[x] += low[start + x] * gate[start + x];
                 }
             }
         });

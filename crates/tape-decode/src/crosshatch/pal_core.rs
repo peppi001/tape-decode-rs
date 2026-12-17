@@ -130,7 +130,7 @@ pub struct Prepared {
 #[derive(Default)]
 struct Temporal {lo:Vec<Real>,ch:Vec<Real>,g:Vec<Real>,valid:Vec<Real>,edge:Vec<Real>,es:[Vec<C>;2]}
 
-fn unified_spatial(mut out:Vec<Real>,phase_gate:&[Real],base:&[Real],ch:&[Real],unit:&[C],m:&FieldMeta,g:&Geometry)->Vec<Real>{
+fn unified_spatial(mut out:Vec<Real>,phase_gate:&mut [Real],base:&[Real],ch:&[Real],unit:&[C],m:&FieldMeta,g:&Geometry)->Vec<Real>{
     let s=g.shape();
 
     let taper=spatial_taper(g);
@@ -142,17 +142,16 @@ fn unified_spatial(mut out:Vec<Real>,phase_gate:&[Real],base:&[Real],ch:&[Real],
     let af=adaptive.map(|(_,sigma,_)|ComplexRowFilter::new(s.w,sigma,R));
     let (top,bottom)=g.bounds();
     out.resize(base.len(),0.0);out.copy_from_slice(base);
-    out.par_chunks_mut(s.w).with_min_len(parallel_min_len().max(4)).enumerate().skip(top).take(bottom-top)
+    out.par_chunks_mut(s.w).zip(phase_gate.par_chunks_mut(s.w)).with_min_len(parallel_min_len().max(4)).enumerate().skip(top).take(bottom-top)
         .for_each_init(||{
             let as_:[ComplexRowScratch;3]=std::array::from_fn(|i|af[i].scratch());
             (vec![C::default();s.w],vec![C::default();s.w],vec![C::default();s.w],
              vec![0.0;s.w],vec![0.0;s.w],vec![0.0;s.w],vec![0.0;s.w],Vec::with_capacity(s.w+42),as_,multi.scratch())
-        },|(modulated,e,refs,pred,corr,budget,confidence,sos_buf,as_,multi_s),(r,dst)|{
+        },|(modulated,e,refs,pred,corr,budget,confidence,sos_buf,as_,multi_s),(r,(dst,pg))|{
             if !valid_row(m,r){return}
             let start=r*s.w;
             let input=&base[start..start+s.w];
             let u=&unit[start..start+s.w];
-            let pg=&phase_gate[start..start+s.w];
             let fixed_active=(22..285).contains(&r);
             for x in g.x0..g.x1{
                 confidence[x]=if fixed_active{
@@ -204,6 +203,11 @@ fn unified_spatial(mut out:Vec<Real>,phase_gate:&[Real],base:&[Real],ch:&[Real],
                 for x in g.x0..g.x1{corr[x]+=k*pg[x]*sos_buf[21+x];}
             }
             for x in g.x0..g.x1{dst[x]=input[x]-corr[x];}
+            // The phase gate is dead after the last band. Keep the actual
+            // correction here: a sub-ULP change can round back to the input.
+            if std::mem::size_of::<Real>()==4 {
+                pg[g.x0..g.x1].copy_from_slice(&corr[g.x0..g.x1]);
+            }
         });
     out
 }
@@ -314,11 +318,12 @@ pub(super) fn prepare_reusing(work:&mut Workspace,y:&[u16],c:&[u16],m:&FieldMeta
     let notch_seconds=began.elapsed().as_secs_f64();
     let began=Instant::now();
     work.gate=weights_rows(take(&mut work.gate),&ch,&amp,m,g,3500.0,8500.0,850.0,2300.0);
-    let mut spatial=unified_spatial(spare,&work.gate,base,&ch,&unit,m,g);
+    let mut spatial=unified_spatial(spare,&mut work.gate,base,&ch,&unit,m,g);
     let spatial_seconds=began.elapsed().as_secs_f64();
     let began=Instant::now();
     if protect_edges && spatial_strength!=0.0 {
-        protect_spatial_edges(&base,&mut spatial,m,g);
+        let source:&[Real]=if std::mem::size_of::<Real>()==4 {&work.gate}else{base};
+        protect_spatial_edges(source,&mut spatial,m,g);
     }
     if spatial_strength!=1.0 { for (v,&b) in spatial.iter_mut().zip(base.iter()) {*v=b+(*v-b)*spatial_strength;} }
     work.unit=unit;
