@@ -54,7 +54,7 @@ unsafe fn avx_convolve(src: &[f32], dst: &mut [f32], offsets: &[usize], weights:
     }
 }
 
-fn convolve(src: &[f32], dst: &mut [f32], offsets: &[usize], weights: &[f32]) {
+pub(super) fn convolve(src: &[f32], dst: &mut [f32], offsets: &[usize], weights: &[f32]) {
     assert_eq!(offsets.len(),weights.len());
     assert!(dst.len()<=src.len()&&offsets.iter().all(|&o|o<=src.len()-dst.len()));
     #[cfg(target_arch="x86_64")]
@@ -125,8 +125,10 @@ fn edge_gate(spatial: &[f64], s: Shape) -> Vec<f32> {
         .with_min_len(parallel_min_len().max(8*s.w))
         .map(|&v| v as f32)
         .collect();
-    let smooth_luma = blur(&clean, s, 1.4, 2.0);
-    drop(clean);
+    edge_gate32(&clean,s)
+}
+fn edge_gate32(clean:&[f32],s:Shape)->Vec<f32>{
+    let smooth_luma=blur(clean,s,1.4,2.0);
     let mut horizontal_max = vec![0.0_f32; s.len()];
     horizontal_max
         .par_chunks_mut(s.w)
@@ -223,6 +225,47 @@ pub(super) fn protect_spatial_edges(
                 // which the spatial stage left untouched.
                 if base[start + x] != dst[x] {
                     dst[x] += (low[start + x] * gate[start + x]) as f64;
+                }
+            }
+        });
+}
+
+pub(super) fn protect_spatial_edges32(
+    base: &[f32],
+    spatial: &mut [f32],
+    meta: &FieldMeta,
+    g: &Geometry,
+) {
+    let s = g.shape();
+    let correction: Vec<f32> = base
+        .par_iter()
+        .with_min_len(parallel_min_len().max(8*s.w))
+        .zip(spatial.par_iter().with_min_len(parallel_min_len().max(8*s.w)))
+        .map(|(&b, &v)| b - v)
+        .collect();
+    if correction.iter().all(|&v| v == 0.0) {
+        return;
+    }
+    let low = gaussian_reflect(&correction, s, CORRECTION_SIGMA_Y, true);
+    drop(correction);
+    let gate = edge_gate32(spatial, s);
+    let (top, bottom) = g.bounds();
+    spatial
+        .par_chunks_mut(s.w)
+        .with_min_len(parallel_min_len().max(8))
+        .enumerate()
+        .skip(top)
+        .take(bottom - top)
+        .for_each(|(r, dst)| {
+            if !valid_row(meta, r) {
+                return;
+            }
+            let start = r * s.w;
+            for x in g.x0 + 1..g.x1 {
+                // Do not leak a neighboring row's correction into a pixel
+                // which the spatial stage left untouched.
+                if base[start + x] != dst[x] {
+                    dst[x] += (low[start + x] * gate[start + x]) as f32;
                 }
             }
         });
