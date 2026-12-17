@@ -498,6 +498,63 @@ pub(crate) fn pal_similarity_rows(
     };
     let wy=weights(1.0);let wx=weights(5.0);
     let left=x0-20;let width=x1-x0+40;let active=x1-x0;
+    let taps=wy.len();
+    let horizontal:Vec<_>=(0..wx.len()).collect();
+    let mut out=vec![0.0;s.len()];
+    let rows_per_block=16;
+    out.par_chunks_mut(rows_per_block*s.w).with_min_len(parallel_min_len()).enumerate()
+        .for_each_init(||{
+            let ring_y=vec![0.0;taps*width];let ring_c=ring_y.clone();
+            let vy=vec![0.0;width];let vc=vy.clone();
+            let hy=vec![0.0;active];let hc=hy.clone();
+            (ring_y,ring_c,vec![usize::MAX;taps],vec![0;taps],vy,vc,hy,hc)
+        },|(ring_y,ring_c,tags,offsets,vy,vc,hy,hc),(block,dst)|{
+            tags.fill(usize::MAX);
+            for (local,row_out) in dst.chunks_mut(s.w).enumerate(){
+                let r=block*rows_per_block+local;
+                if r<top||r>=bottom{continue}
+                let ar=r*s.w+x0..r*s.w+x1;
+                if ga[ar.clone()].iter().zip(&gb[ar]).all(|(&x,&y)|x==0.0&&y==0.0){continue}
+                for (j,delta) in (-4isize..=4).enumerate(){
+                    let row=index(r as isize+delta,s.h,Boundary::Reflect);
+                    let slot=row%taps;
+                    if tags[slot]!=row{
+                        let base=row*s.w+left;
+                        let dst=slot*width;
+                        for x in 0..width{
+                            ring_y[dst+x]=(a[base+x]-b[base+x]).abs();
+                            ring_c[dst+x]=(c[base+x]-d[base+x]).abs();
+                        }
+                        tags[slot]=row;
+                    }
+                    offsets[j]=slot*width;
+                }
+                // Independent blocks reproduce the same taps and arithmetic.
+                convolve(ring_y,vy,offsets,&wy);
+                convolve(ring_c,vc,offsets,&wy);
+                convolve(vy,hy,&horizontal,&wx);
+                convolve(vc,hc,&horizontal,&wx);
+                for (x,v) in row_out[x0..x1].iter_mut().enumerate(){
+                    *v=(-(hy[x]/scale).powi(2)-(hc[x]/3000.0).powi(2)).exp();
+                }
+            }
+        });
+    out
+}
+#[cfg(test)]
+fn pal_similarity_serial_reference(
+    a:&[f64],b:&[f64],c:&[f64],d:&[f64],ga:&[f64],gb:&[f64],
+    s:Shape,top:usize,bottom:usize,x0:usize,x1:usize,scale:f64
+)->Vec<f64>{
+    assert!([a,b,c,d,ga,gb].iter().all(|v|v.len()==s.len()));
+    assert!(top<=bottom&&bottom<=s.h&&x0<x1&&x0>=20&&x1+20<=s.w);
+    let weights=|sigma:f64|{
+        let r=(4.0*sigma+0.5) as isize;
+        let mut v:Vec<_>=(-r..=r).map(|j|(-0.5*(j as f64/sigma).powi(2)).exp()).collect();
+        let sum:f64=v.iter().sum();for w in &mut v{*w/=sum;}v
+    };
+    let wy=weights(1.0);let wx=weights(5.0);
+    let left=x0-20;let width=x1-x0+40;let active=x1-x0;
     let taps=wy.len();let mut ring_y=vec![0.0;taps*width];let mut ring_c=ring_y.clone();
     let mut tags=vec![usize::MAX;taps];let mut offsets=vec![0;taps];
     let horizontal:Vec<_>=(0..wx.len()).collect();
@@ -533,6 +590,48 @@ pub(crate) fn pal_similarity_rows(
     }
     out
 }
+#[cfg(test)]
+mod similarity_performance_tests {
+    use super::*;
+    fn scene(s:Shape)->[Vec<f64>;6] {
+        std::array::from_fn(|k|(0..s.len()).map(|i|{
+            if k>=4 {if (i/s.w+k)%7==0 {0.0}else{1.0}}
+            else {((i*71+k*103)%40001) as f64}
+        }).collect())
+    }
+
+    #[test]
+    fn row_blocks_match_serial_and_reversed_pairs_exactly(){
+        let s=Shape{h:73,w:97};let [a,b,c,d,ga,gb]=scene(s);
+        let old=pal_similarity_serial_reference(&a,&b,&c,&d,&ga,&gb,s,3,69,20,77,1450.0);
+        let new=pal_similarity_rows(&a,&b,&c,&d,&ga,&gb,s,3,69,20,77,1450.0);
+        let reversed=pal_similarity_rows(&b,&a,&d,&c,&gb,&ga,s,3,69,20,77,1450.0);
+        assert_eq!(new,old);
+        assert_eq!(reversed,old);
+    }
+
+    #[test]
+    #[ignore = "Release-mode throughput measurement"]
+    fn performance_reference_similarity(){
+        let s=Shape{h:313,w:1135};let [a,b,c,d,ga,gb]=scene(s);
+        let pool=rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
+        pool.install(||{
+            let mut timings=Vec::new();
+            for old in [true,false] {
+                let mut times=Vec::new();
+                for i in 0..21 {
+                    let t=std::time::Instant::now();
+                    let f=if old {pal_similarity_serial_reference}else{pal_similarity_rows};
+                    std::hint::black_box(f(&a,&b,&c,&d,&ga,&gb,s,23,310,185,1107,1450.0));
+                    if i>0 {times.push(t.elapsed().as_secs_f64()*1000.0);}
+                }
+                times.sort_by(f64::total_cmp);timings.push(times[times.len()/2]);
+            }
+            eprintln!("Temporal pair median: reference {:.3} ms, optimized {:.3} ms, {:.2}x",timings[0],timings[1],timings[0]/timings[1]);
+        });
+    }
+}
+
 pub fn max_filter(a:&[f64],s:Shape,hy:usize,hx:usize)->Vec<f64>{
     let horizontal=|a:&[f64],s:Shape,r:usize| -> Vec<f64> {
         if r==0{return a.to_vec()}

@@ -18,6 +18,9 @@ jobs:
           rustup default nightly
       - name: Test
         run: cargo test --locked --workspace
+      - name: Benchmark exact restoration kernels
+        if: github.ref == 'refs/heads/test/pal-extreme-detail'
+        run: cargo test --locked --release -p tape-decode performance_reference -- --ignored --nocapture
 
   windows:
     name: Windows x86-64

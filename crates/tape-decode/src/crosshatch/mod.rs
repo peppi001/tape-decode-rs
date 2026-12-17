@@ -158,7 +158,11 @@ impl Config {
     fn extreme(&self)->bool { matches!(self.settings.preset,Preset::PalExtreme|Preset::PalExtremeDetail) }
 }
 enum Prepared {Bypass,Single(Vec<u16>),Extreme(pal::Prepared)}
-struct Entry {field:Field,meta:FieldMeta,prepared:Prepared}
+struct Entry {
+    field:Field,meta:FieldMeta,prepared:Prepared,
+    // At most two earlier same-parity fields, at offsets 2 and 4.
+    past_similarity:[Option<Vec<f64>>;2],
+}
 struct History {loc:u64,meta:FieldMeta,prepared:Prepared}
 #[derive(Default)]
 struct Timings {fields:usize, prepare:Duration, finish:Duration, deringing:Duration, chroma:Duration}
@@ -204,11 +208,11 @@ impl Stream {
             },
         };
         self.timings.prepare+=began.elapsed();
-        self.pending.push_back(Entry{field,meta,prepared});
+        self.pending.push_back(Entry{field,meta,prepared,past_similarity:[None,None]});
         if self.pending.len()>(if self.config.extreme(){4}else{0}) {Ok(self.pop())}else{Ok(None)}
     }
     pub fn pop(&mut self)->Option<Field> {
-        let Entry{mut field,meta,prepared}=self.pending.pop_front()?;
+        let Entry{mut field,meta,prepared,mut past_similarity}=self.pending.pop_front()?;
         let loc=field.inner.info.file_loc;
         let g=&self.config.geometry;let s=&self.config.settings;
         let began=Instant::now();
@@ -224,19 +228,43 @@ impl Stream {
                     other.is_first_field==meta.is_first_field&&!other.is_duplicate_field&&!meta.is_duplicate_field
                     && loc.abs_diff(other_loc).abs_diff(expected)<=self.config.spf/3
                 };
+                // Reuse the symmetric weights when the later field reaches
+                // the front. Histories and offsets retain the original order.
                 for (i,h) in self.history.iter().enumerate() {
                     let d=self.history.len()-i;
                     if (d==2||d==4)&&matches(&h.meta,h.loc,d) {
-                        if let Prepared::Extreme(n)=&h.prepared {refs.push((n,d));}
+                        if let Prepared::Extreme(n)=&h.prepared {
+                            // A caller can pop before all future fields have
+                            // arrived; in that case calculate the missing pair.
+                            past_similarity[d/2-1].get_or_insert_with(||pal::pair_similarity(p,n,d,g));
+                        }
+                    }
+                }
+                for (i,h) in self.pending.iter_mut().enumerate() {
+                    let d=i+1;
+                    if (d==2||d==4)&&matches(&h.meta,h.field.inner.info.file_loc,d) {
+                        if let Prepared::Extreme(n)=&h.prepared {
+                            h.past_similarity[d/2-1]=Some(pal::pair_similarity(p,n,d,g));
+                        }
+                    }
+                }
+                for (i,h) in self.history.iter().enumerate() {
+                    let d=self.history.len()-i;
+                    if (d==2||d==4)&&matches(&h.meta,h.loc,d) {
+                        if let Prepared::Extreme(n)=&h.prepared {
+                            refs.push((n,d,past_similarity[d/2-1].as_deref().expect("matching past pair")));
+                        }
                     }
                 }
                 for (i,h) in self.pending.iter().enumerate() {
                     let d=i+1;
                     if (d==2||d==4)&&matches(&h.meta,h.field.inner.info.file_loc,d) {
-                        if let Prepared::Extreme(n)=&h.prepared {refs.push((n,d));}
+                        if let Prepared::Extreme(n)=&h.prepared {
+                            refs.push((n,d,h.past_similarity[d/2-1].as_deref().expect("matching future pair")));
+                        }
                     }
                 }
-                dsp::with_fft_gaussian(true,||pal::finish_with_strength(p,&refs,g,s.temporal))
+                dsp::with_fft_gaussian(true,||pal::finish_cached_with_strength(p,&refs,g,s.temporal))
             }
         };
         if s.preset!=Preset::Off && s.mix!=1.0 {
@@ -324,6 +352,48 @@ mod tests {
             assert_eq!(out.luma().len(),g.samples());
             assert!(s.is_empty());
         }
+    }
+    #[test]
+    fn extreme_stream_reuses_matching_pairs_without_changing_samples() {
+        let g=Geometry{system:System::PAL,width:1135,height:313,sample_rate:17734375.0,x0:185,x1:1107};
+        let cfg=Config{settings:Settings{preset:Preset::PalExtremeDetail,..Default::default()},geometry:g.clone(),spf:800001,
+            chroma:ChromaSettings::default(),deringing:DeringingSettings::default(),fast:None};
+        let mut stream=Stream::new(cfg);
+        let c:Vec<u16>=(0..g.samples()).map(|i|[42767,32767,22767,32767][(i%g.width)%4]).collect();
+        let prepared:Vec<_>=(0..2).map(|phase|{
+            let y:Vec<u16>=(0..g.samples()).map(|i|(30000.0+3500.0*(i as f64*0.45+phase as f64).cos()+(i*71%300) as f64).round() as u16).collect();
+            dsp::with_fft_gaussian(true,||pal::prepare_with_strength(&y,&c,&FieldMeta::default(),&g,1.0,1.0,true))
+        }).collect();
+        for seq in 1..=6 {
+            stream.pending.push_back(Entry{field:test_field(&g,seq),
+                meta:FieldMeta{is_first_field:seq%2==1,is_duplicate_field:seq==6,..Default::default()},
+                prepared:Prepared::Extreme(prepared[(seq/2)%2].clone()),past_similarity:[None,None]});
+        }
+        let mut reused=false;
+        while let Some(front)=stream.pending.front() {
+            reused|=front.past_similarity.iter().any(Option::is_some);
+            let expected={
+                let Prepared::Extreme(p)=&front.prepared else {unreachable!()};
+                let mut refs=Vec::new();
+                let valid=|other:&FieldMeta,d:usize| (d==2||d==4)&&other.is_first_field==front.meta.is_first_field
+                    &&!other.is_duplicate_field&&!front.meta.is_duplicate_field;
+                for (i,h) in stream.history.iter().enumerate(){
+                    let d=stream.history.len()-i;
+                    if valid(&h.meta,d) {
+                        if let Prepared::Extreme(n)=&h.prepared {refs.push((n,d));}
+                    }
+                }
+                for (i,h) in stream.pending.iter().skip(1).enumerate(){
+                    let d=i+1;
+                    if valid(&h.meta,d) {
+                        if let Prepared::Extreme(n)=&h.prepared {refs.push((n,d));}
+                    }
+                }
+                pal::finish_with_strength(p,&refs,&g,1.0)
+            };
+            assert_eq!(stream.pop().unwrap().luma(),expected);
+        }
+        assert!(reused,"same-parity pairs must be reused");
     }
     #[test]
     fn fast_presets_dispatch_to_original_algorithm() {

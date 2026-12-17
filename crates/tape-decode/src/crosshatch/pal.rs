@@ -64,7 +64,7 @@ fn masked_envelope(input:&[u16],s:Shape,cycles:f64,sigma:f64,needed:&[bool])->Ve
     let carr=carrier(s.w,cycles);
     let filter=ComplexRowFilter::new(s.w,sigma,R);
     let mut out=vec![C::default();s.len()];
-    out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).enumerate()
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len().max(4)).enumerate()
         .for_each_init(||(vec![C::default();s.w],filter.scratch()),|(row,scratch),(r,dst)|{
             if !needed[r]{return}
             for ((v,&a),&c) in row.iter_mut().zip(&input[r*s.w..(r+1)*s.w]).zip(&carr){*v=c*(a as f64);}
@@ -82,7 +82,7 @@ fn weights_rows(ch:&[f64],amp:&[f64],m:&FieldMeta,g:&Geometry,ct:f64,cs:f64,at:f
         ((x-g.x0) as f64/12.0).min(1.0)*((g.x1-x) as f64/12.0).min(1.0)
     ).collect();
     let mut out=vec![0.0;s.len()];
-    out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).enumerate()
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len().max(4)).enumerate()
         .skip(top).take(bottom-top).for_each(|(r,dst)|{
             if !valid_row(m,r){return}
             let start=r*s.w+g.x0;
@@ -99,7 +99,7 @@ fn weights_rows(ch:&[f64],amp:&[f64],m:&FieldMeta,g:&Geometry,ct:f64,cs:f64,at:f
 fn phase_and_unit(a:&[C],s:Shape)->(Vec<f64>,Vec<C>){
     let mut amp=vec![0.0;s.len()];
     let mut unit=vec![C::default();s.len()];
-    amp.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(unit.par_chunks_mut(s.w)).enumerate().for_each(|(r,(dst,phase))|{
+    amp.par_chunks_mut(s.w).with_min_len(parallel_min_len().max(4)).zip(unit.par_chunks_mut(s.w)).enumerate().for_each(|(r,(dst,phase))|{
         let center=&a[r*s.w..(r+1)*s.w];
         let f=(r+2)%s.h;let b=(r+s.h-2)%s.h;
         let forward=&a[f*s.w..(f+1)*s.w];
@@ -114,7 +114,7 @@ fn phase_and_unit(a:&[C],s:Shape)->(Vec<f64>,Vec<C>){
 }
 fn gradient_rows(lo:&[f64],s:Shape)->Vec<f64>{
     let mut out=vec![0.0;s.len()];
-    out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).enumerate().for_each(|(r,dst)|{
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len().max(4)).enumerate().for_each(|(r,dst)|{
         let t=r.saturating_sub(1);let b=(r+1).min(s.h-1);
         let row=&lo[r*s.w..(r+1)*s.w];
         let top=&lo[t*s.w..(t+1)*s.w];
@@ -127,10 +127,12 @@ fn gradient_rows(lo:&[f64],s:Shape)->Vec<f64>{
     });
     out
 }
+#[cfg_attr(test,derive(Clone))]
 pub struct Prepared {
     z:Vec<u16>, spatial:Vec<f64>, temporal:Temporal,
     pub(crate) stage_seconds:[f64;4],
 }
+#[cfg_attr(test,derive(Clone))]
 struct Temporal {lo:Vec<f64>,ch:Vec<f64>,g:Vec<f64>,valid:Vec<f64>,edge:Vec<f64>,es:[Vec<C>;2]}
 
 fn unified_spatial(base:&[f64],ch:&[f64],amp:&[f64],unit:&[C],m:&FieldMeta,g:&Geometry)->Vec<f64>{
@@ -145,7 +147,7 @@ fn unified_spatial(base:&[f64],ch:&[f64],amp:&[f64],unit:&[C],m:&FieldMeta,g:&Ge
     let af=adaptive.map(|(_,sigma,_)|ComplexRowFilter::new(s.w,sigma,R));
     let (top,bottom)=g.bounds();
     let mut out=base.to_vec();
-    out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).enumerate().skip(top).take(bottom-top)
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len().max(4)).enumerate().skip(top).take(bottom-top)
         .for_each_init(||{
             let as_:[ComplexRowScratch;3]=std::array::from_fn(|i|af[i].scratch());
             (vec![C::default();s.w],vec![C::default();s.w],vec![C::default();s.w],
@@ -217,7 +219,7 @@ fn analysis_blur_packed(a:&[f64],s:Shape,sy:f64,sx:f64)->Vec<f64>{
     let a=gaussian(a,s,sy,true,R);
     let filter=ComplexRowFilter::new_fft(s.w,sx,R);
     let mut out=vec![0.0;s.len()];
-    out.par_chunks_mut(2*s.w).with_min_len(parallel_min_len()).zip(a.par_chunks(2*s.w))
+    out.par_chunks_mut(2*s.w).with_min_len(parallel_min_len().max(4)).zip(a.par_chunks(2*s.w))
         .for_each_init(||(vec![C::default();s.w],vec![C::default();s.w],filter.scratch()),|(input,output,scratch),(dst,src)|{
             let (a,b)=src.split_at(s.w);
             for (x,v) in input.iter_mut().enumerate(){*v=C::new(a[x],b.get(x).copied().unwrap_or(0.0));}
@@ -231,7 +233,7 @@ fn analysis_blur_packed(a:&[f64],s:Shape,sy:f64,sx:f64)->Vec<f64>{
 fn combined_temporal_envelopes(input:&[f64],s:Shape,top:usize,bottom:usize,x0:usize,x1:usize)->(Vec<C>,Vec<C>){
     let plan=CombinedTemporalPlan::new(s.w,x0,x1,[(1.881/FS,9.0),(3.135/FS,8.0)]);
     let mut a=vec![C::default();s.len()];let mut b=vec![C::default();s.len()];
-    a.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(b.par_chunks_mut(s.w)).zip(input.par_chunks(s.w)).enumerate()
+    a.par_chunks_mut(s.w).with_min_len(parallel_min_len().max(4)).zip(b.par_chunks_mut(s.w)).zip(input.par_chunks(s.w)).enumerate()
         .for_each_init(||plan.scratch(),|scratch,(r,((a,b),row))|{
             if r>=top&&r<bottom{plan.apply(row,a,b,scratch);}
         });
@@ -243,7 +245,7 @@ fn chroma_magnitude_rows(c:&[u16],s:Shape)->Vec<f64>{
     let carr=carrier(s.w,0.25);
     let filter=ComplexRowFilter::new_fft(s.w,6.0,R);
     let mut out=vec![0.0;s.len()];
-    out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).zip(c.par_chunks(s.w))
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len().max(4)).zip(c.par_chunks(s.w))
         .for_each_init(||(vec![C::default();s.w],vec![C::default();s.w],filter.scratch()),
             |(row,e,scratch),(dst,src)|{
                 for ((v,&a),&c) in row.iter_mut().zip(src).zip(&carr){*v=c*(a as f64);}
@@ -376,7 +378,7 @@ pub(super) fn pair_similarity(p:&Prepared,n:&Prepared,d:usize,g:&Geometry)->Vec<
 pub(super) fn finish_cached(p:&Prepared,neighbors:&[(&Prepared,usize,&[f64])],g:&Geometry)->Vec<u16>{
     finish_cached_with_strength(p,neighbors,g,1.0)
 }
-fn finish_cached_with_strength(p:&Prepared,neighbors:&[(&Prepared,usize,&[f64])],g:&Geometry,temporal_strength:f64)->Vec<u16>{
+pub(super) fn finish_cached_with_strength(p:&Prepared,neighbors:&[(&Prepared,usize,&[f64])],g:&Geometry,temporal_strength:f64)->Vec<u16>{
     let t=&p.temporal;
     let s=g.shape();
     assert!(neighbors.len()<=4);
@@ -386,7 +388,7 @@ fn finish_cached_with_strength(p:&Prepared,neighbors:&[(&Prepared,usize,&[f64])]
     )).collect();
     let refs=[carrier(s.w,1.881/FS),carrier(s.w,3.135/FS)];
     let mut out=p.z.clone();
-    out.par_chunks_mut(s.w).with_min_len(parallel_min_len()).enumerate().for_each(|(r,row)|{
+    out.par_chunks_mut(s.w).with_min_len(parallel_min_len().max(4)).enumerate().for_each(|(r,row)|{
         for (x,v) in row.iter_mut().enumerate(){
             let i=r*s.w+x;
             // The fused pair estimator deliberately omits rows and samples
