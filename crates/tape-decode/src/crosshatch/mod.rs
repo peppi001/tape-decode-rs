@@ -166,19 +166,23 @@ struct Entry {
 struct History {loc:u64,meta:FieldMeta,prepared:Prepared}
 #[derive(Default)]
 struct Timings {fields:usize, prepared_count:usize, stages:[f64;5], prepare:Duration, finish:Duration, deringing:Duration, chroma:Duration}
-pub struct Stream {workspace:pal::Workspace,config:Config,pending:VecDeque<Entry>,history:VecDeque<History>,timings:Timings}
+pub struct Stream {
+    paired:bool, staged:Option<(Field,FieldMeta)>, second:pal::Workspace,
+    workspace:pal::Workspace,config:Config,pending:VecDeque<Entry>,history:VecDeque<History>,timings:Timings}
 impl Stream {
-    pub fn new(config:Config)->Self {Self{workspace:pal::Workspace::default(),config,pending:VecDeque::new(),history:VecDeque::new(),timings:Timings::default()}}
-    pub fn is_empty(&self)->bool {self.pending.is_empty()}
+    pub fn new(config:Config)->Self {Self{
+        paired:config.extreme() && std::env::var("TAPE_DECODE_EXTREME_BATCH").as_deref()==Ok("2"),
+        staged:None,second:pal::Workspace::default(),workspace:pal::Workspace::default(),config,pending:VecDeque::new(),history:VecDeque::new(),timings:Timings::default()}}
+    pub fn is_empty(&self)->bool {self.staged.is_none() && self.pending.is_empty()}
     /// Average wall time spent in each restoration stage (not CPU time).
     pub fn log_timings(&self) {
         let t=&self.timings;
         if t.fields==0{return;}
         let ms=|d:Duration|d.as_secs_f64()*1000.0/t.fields as f64;
-        tracing::info!("Restoration timing ({} fields, ms/field): crosshatch prepare {:.3}, temporal/merge {:.3}, deringing {:.3}, chroma alignment {:.3}",t.fields,ms(t.prepare),ms(t.finish),ms(t.deringing),ms(t.chroma));
+        tracing::info!("Restoration timing ({} fields, ms/field): crosshatch prepare {:.3}, temporal/merge {:.3}, deringing {:.3}, chroma alignment {:.3}",t.fields,t.prepare.as_secs_f64()*1000.0/t.prepared_count.max(t.fields) as f64,ms(t.finish),ms(t.deringing),ms(t.chroma));
         if t.prepared_count>0 {
             let [notch,analysis,spatial,detail,temporal]=t.stages.map(|s|1000.0*s/t.prepared_count as f64);
-            tracing::info!("Extreme prepare ({} fields, ms/field): analysis {:.3}, notch {:.3}, spatial {:.3}, detail/mix {:.3}, temporal prep {:.3}",t.prepared_count,analysis,notch,spatial,detail,temporal);
+            tracing::info!("Extreme prepare ({} fields, ms/field): analysis {:.3}, notch {:.3}, spatial {:.3}, detail/mix {:.3}, temporal prep {:.3}, batch {}",t.prepared_count,analysis,notch,spatial,detail,temporal,if self.paired{2}else{1});
         }
     }
     pub fn push(&mut self,field:Field)->Result<Option<Field>> {
@@ -192,6 +196,21 @@ impl Stream {
         let info=&field.inner.info;
         let meta=FieldMeta{is_first_field:info.is_first_field,is_duplicate_field:info.is_duplicate_field,
             dropouts:Dropouts{field_line:info.drop_outs.as_ref().map(|d|d.field_line.iter().map(|&v|v as usize).collect()).unwrap_or_default()}};
+        if self.paired {
+            if let Some(first)=self.staged.take(){
+                let began=Instant::now();
+                let (a,b)=rayon::join(
+                    ||Self::prepare_one(&mut self.workspace,first,g,s),
+                    ||Self::prepare_one(&mut self.second,(field,meta),g,s));
+                self.timings.prepare+=began.elapsed();
+                self.enqueue(a);
+                self.enqueue(b);
+            }else{
+                self.staged=Some((field,meta));
+            }
+            // Never finish a field until its four future neighbors are ready.
+            return Ok(if self.pending.len()>4 {self.pop_ready()}else{None});
+        }
         let began=Instant::now();
         let prepared=match s.preset {
             Preset::Off=>Prepared::Bypass,
@@ -212,14 +231,31 @@ impl Stream {
             },
         };
         self.timings.prepare+=began.elapsed();
-        if let Prepared::Extreme(p)=&prepared {
+        self.enqueue(Entry{field,meta,prepared,past_similarity:[None,None]});
+        if self.pending.len()>(if self.config.extreme(){4}else{0}) {Ok(self.pop_ready())}else{Ok(None)}
+    }
+    fn prepare_one(work:&mut pal::Workspace,(field,meta):(Field,FieldMeta),g:&Geometry,s:&Settings)->Entry {
+        let c=field.chroma().expect("chroma validated by push");
+        let p=dsp::with_fft_gaussian(true,||pal::prepare_reusing(work,field.luma(),c,&meta,g,s.notch,s.spatial,s.preset==Preset::PalExtremeDetail));
+        Entry{field,meta,prepared:Prepared::Extreme(p),past_similarity:[None,None]}
+    }
+    fn enqueue(&mut self,entry:Entry){
+        if let Prepared::Extreme(p)=&entry.prepared {
             self.timings.prepared_count+=1;
             for (sum,seconds) in self.timings.stages.iter_mut().zip(p.stage_seconds){*sum+=seconds;}
         }
-        self.pending.push_back(Entry{field,meta,prepared,past_similarity:[None,None]});
-        if self.pending.len()>(if self.config.extreme(){4}else{0}) {Ok(self.pop())}else{Ok(None)}
+        self.pending.push_back(entry);
     }
     pub fn pop(&mut self)->Option<Field> {
+        if let Some(last)=self.staged.take(){
+            let began=Instant::now();
+            let entry=Self::prepare_one(&mut self.workspace,last,&self.config.geometry,&self.config.settings);
+            self.timings.prepare+=began.elapsed();
+            self.enqueue(entry);
+        }
+        self.pop_ready()
+    }
+    fn pop_ready(&mut self)->Option<Field> {
         let Entry{mut field,meta,prepared,mut past_similarity}=self.pending.pop_front()?;
         let loc=field.inner.info.file_loc;
         let g=&self.config.geometry;let s=&self.config.settings;
@@ -303,7 +339,8 @@ impl Stream {
             self.history.push_back(History{loc,meta,prepared});
             if self.history.len()>4 {
                 if let Some(History{prepared:Prepared::Extreme(p),..})=self.history.pop_front(){
-                    self.workspace.retired=Some(p);
+                    if self.paired && self.workspace.retired.is_some(){self.second.retired=Some(p);}
+                    else{self.workspace.retired=Some(p);}
                 }
             }
         }
@@ -350,6 +387,30 @@ mod tests {
             assert_eq!(out.luma(),original);
         }
         assert!(s.is_empty());
+    }
+    #[test]
+    fn paired_extreme_keeps_order_and_flushes_odd_tail(){
+        let g=Geometry{system:System::PAL,width:1135,height:313,sample_rate:17734375.0,x0:185,x1:1107};
+        let cfg=Config{settings:Settings{preset:Preset::PalExtremeDetail,..Default::default()},geometry:g.clone(),spf:800001,
+            chroma:ChromaSettings::default(),deringing:DeringingSettings::default(),fast:None};
+        let run=|paired:bool|{
+            let mut stream=Stream::new(cfg.clone());
+            stream.paired=paired;
+            let mut result=Vec::new();
+            for seq in 1..=13 {
+                let mut field=test_field(&g,seq);
+                let y=(0..g.samples()).map(|x|(30000.0+3500.0*(x as f64*0.45+seq as f64).cos()) as u16).collect();
+                field.corrected_luma=Some(y);
+                field.inner.info.is_duplicate_field=seq==7;
+                if let Some(f)=stream.push(field).unwrap(){result.push((f.inner.info.seq_no,f.luma().to_vec()));}
+                assert!(!stream.is_empty());
+            }
+            while let Some(f)=stream.pop(){result.push((f.inner.info.seq_no,f.luma().to_vec()));}
+            assert!(stream.is_empty());
+            assert_eq!(result.len(),13);
+            result
+        };
+        assert!(run(false)==run(true));
     }
     #[test]
     fn extreme_short_stream_flushes_every_field_in_order() {

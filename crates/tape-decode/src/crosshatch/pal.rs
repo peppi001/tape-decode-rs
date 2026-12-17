@@ -324,6 +324,7 @@ pub(super) fn correct_detail(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,settings
 // Scratch belongs to a single stream. Only retired history may be recycled.
 #[derive(Default)]
 pub(super) struct Workspace {
+    notch:NotchBuffers,
     raw:Vec<f64>,tmp:Vec<f64>,amp:Vec<f64>,base:Vec<f64>,gate:Vec<f64>,
     unit:Vec<C>,envelope:Vec<C>,crop:Vec<f64>,pub(super) retired:Option<Prepared>,
 }
@@ -345,7 +346,7 @@ pub(super) fn prepare_reusing(work:&mut Workspace,y:&[u16],c:&[u16],m:&FieldMeta
     let crop=Shape{h:286,w:g.x1-g.x0};
     let a=&mut work.crop;a.clear();
     for r in 24..310{a.extend(y[r*s.w+g.x0..r*s.w+g.x1].iter().map(|&v|v as f64));}
-    let q=pal_notch_packed(&a,crop,FS);
+    let q=notch_reuse(a,crop,FS,None,true,&mut work.notch);
     let base=&mut work.base;base.clear();base.extend(y.iter().map(|&v|v as f64));
     let (top,bottom)=g.bounds();
     for yy in 0..crop.h{
@@ -357,6 +358,7 @@ pub(super) fn prepare_reusing(work:&mut Workspace,y:&[u16],c:&[u16],m:&FieldMeta
             base[dst]=a[i]-q[i]*smooth((ch[dst]-1000.0)/3000.0)*fade*notch_strength;
         }
     }
+    work.notch.output=q;
     let notch_seconds=began.elapsed().as_secs_f64();
     let began=Instant::now();
     work.gate=weights_rows(take(&mut work.gate),&ch,&amp,m,g,3500.0,8500.0,850.0,2300.0);

@@ -21,50 +21,58 @@ jobs:
       - name: Benchmark exact restoration kernels
         if: github.ref == 'refs/heads/test/pal-extreme-detail'
         run: cargo test --locked --release -p tape-decode performance_reference -- --ignored --nocapture --test-threads=1
-      - name: Compare Extreme preparation with build 46
+      - name: Compare Extreme preparation against build 47
         if: github.ref == 'refs/heads/test/pal-extreme-detail'
         run: |
           dir=crates/tape-decode/src/crosshatch
-          baseline=a3919d4cd26ee332cb9ca6e49605d7188b697058
+          baseline=8336c202f63f7b3774b01ca7204e0adc0d2f0be0
           git fetch --no-tags --depth=1 origin "$baseline"
-          git show "$baseline:$dir/pal.rs" > "$dir/pal46.rs"
-          echo '#[cfg(test)] mod pal46;' >> "$dir/mod.rs"
+          git show "$baseline:$dir/pal.rs" | sed 's/pal_notch_packed(/notch47(/g' > "$dir/pal47.rs"
+          git show "$baseline:$dir/dsp.rs" | sed -n '/^fn packed_notch_impl(/,/^}/p' | sed 's/^fn packed_notch_impl(/pub(super) fn dense47(/' >> "$dir/dsp.rs"
+          echo 'pub(super) fn notch47(a:&[f64],s:Shape,fs:f64)->Vec<f64>{dense47(a,s,fs,None,true)}' >> "$dir/dsp.rs"
+          echo '#[cfg(test)] mod pal47;' >> "$dir/mod.rs"
           cat >> "$dir/mod.rs" <<'RUST'
           #[test]
-          fn benchmark_prepare_46(){
+          fn benchmark_prepare_47(){
               let g=Geometry{system:System::PAL,width:1135,height:313,sample_rate:17734375.0,x0:185,x1:1107};
-              let mut work=pal::Workspace::default();
+              let mut old=pal47::Workspace::default();let mut old2=pal47::Workspace::default();
+              let mut single=pal::Workspace::default();let mut single2=pal::Workspace::default();
+              let mut left=pal::Workspace::default();
+              let mut right=pal::Workspace::default();
               let pool=rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
               pool.install(||dsp::with_fft_gaussian(true,||{
-                  let mut times=[Vec::new(),Vec::new()];
-                  let mut prev=None;
-                  let mut prev46=None;
-                  for i in 0..24usize {
-                      let y:Vec<u16>=(0..g.samples()).map(|x|(30000.0+3500.0*(x as f64*0.45+i as f64).cos()+(x*71%300) as f64).round() as u16).collect();
-                      let c:Vec<u16>=(0..g.samples()).map(|x|if i==1{32767}else{[42767,32767,22767,32767][(x%g.width)%4]}).collect();
-                      let mut m=FieldMeta::default();
-                      if i%3==0{m.dropouts.field_line.push(120);}
-                      let mut old=None;
-                      let mut new=None;
-                      for j in [i%2,1-i%2]{
+                  let mut times:[Vec<f64>;3]=Default::default();
+                  let c:Vec<u16>=(0..g.samples()).map(|x|[42767,32767,22767,32767][(x%g.width)%4]).collect();
+                  let m=FieldMeta::default();
+                  for i in 0..21usize {
+                      let scene=|k:usize| (0..g.samples()).map(|x|(30000.0+3500.0*(x as f64*0.45+k as f64).cos()+(x*71%300) as f64).round() as u16).collect::<Vec<_>>();
+                      let a=scene(i*2);let b=scene(i*2+1);
+                      let run=|w:&mut pal::Workspace,y:&[u16]|dsp::with_fft_gaussian(true,||pal::prepare_reusing(w,y,&c,&m,&g,1.0,1.0,true));
+                      let mut outputs=[Vec::new(),Vec::new(),Vec::new()];
+                      for j in [i%3,(i+1)%3,(i+2)%3]{
                           let start=std::time::Instant::now();
-                          if j==0 {old=Some(pal46::prepare_with_strength(&y,&c,&m,&g,1.0,1.0,true));}
-                          else {new=Some(pal::prepare_reusing(&mut work,&y,&c,&m,&g,1.0,1.0,true));}
-                          if i>=4 {times[j].push(start.elapsed().as_secs_f64()*1000.0);}
+                          if j==0 {
+                              let x=pal47::prepare_reusing(&mut old,&a,&c,&m,&g,1.0,1.0,true);
+                              let y=pal47::prepare_reusing(&mut old2,&b,&c,&m,&g,1.0,1.0,true);
+                              if i>=3 {times[j].push(start.elapsed().as_secs_f64()*500.0);}
+                              outputs[j]=pal47::finish(&x,&[(&y,2)],&g);
+                              old.retired=Some(x);old2.retired=Some(y);
+                          }else{
+                              let (x,y)=if j==1 {(run(&mut single,&a),run(&mut single2,&b))}
+                                  else{rayon::join(||run(&mut left,&a),||run(&mut right,&b))};
+                              if i>=3 {times[j].push(start.elapsed().as_secs_f64()*500.0);}
+                              outputs[j]=pal::finish(&x,&[(&y,2)],&g);
+                              if j==1 {single.retired=Some(x);single2.retired=Some(y);}else{left.retired=Some(x);right.retired=Some(y);}
+                          }
                       }
-                      let (a,b)=(old.unwrap(),new.unwrap());
-                      let refs46:Vec<_>=prev46.iter().map(|p|(p,2)).collect();
-                      let refs:Vec<_>=prev.iter().map(|p|(p,2)).collect();
-                      assert!(pal46::finish(&a,&refs46,&g)==pal::finish(&b,&refs,&g));
-                      prev46=Some(a);
-                      work.retired=prev.replace(b);
+                      assert!(outputs[0]==outputs[1] && outputs[0]==outputs[2]);
                   }
-                  let [a,b]=times.map(|mut v|{v.sort_by(f64::total_cmp);v[10]});
-                  eprintln!("Prepare median: build 46 {a:.3} ms, reuse {b:.3} ms, {:.2}x",a/b);
+                  let [a,b,c]=times.map(|mut v|{v.sort_by(f64::total_cmp);(v[8]+v[9])*0.5});
+                  eprintln!("Prepare median: build 47 {a:.3} ms, single {b:.3} ms, paired {c:.3} ms per field");
               }));
           }
           RUST
-          cargo test --locked --release -p tape-decode benchmark_prepare_46 -- --nocapture
+          cargo test --locked --release -p tape-decode benchmark_prepare_47 -- --nocapture
 
   windows:
     name: Windows x86-64

@@ -840,6 +840,21 @@ fn pal_notch_packed_profile(a:&[f64],s:Shape,fs:f64,detail:Option<&crate::crossh
     packed_notch_impl(a,s,fs,detail,true)
 }
 fn packed_notch_impl(a:&[f64],s:Shape,fs:f64,detail:Option<&crate::crosshatch::PalBand>,prune:bool)->Vec<f64>{
+    notch_reuse(a,s,fs,detail,prune,&mut NotchBuffers::default())
+}
+#[derive(Default)]
+pub(super) struct NotchBuffers { spectrum:Vec<C>,columns:Vec<C>,pub(super) output:Vec<f64> }
+fn tiled_transpose(src:&[C],dst:&mut [C],s:Shape){
+    assert_eq!(src.len(),s.len());
+    assert_eq!(dst.len(),s.len());
+    dst.par_chunks_mut(12*s.h).with_min_len(parallel_min_len()).enumerate().for_each(|(tile,block)|{
+        let x=tile*12;
+        for (y,row) in src.chunks_exact(s.w).enumerate(){
+            for (col,&v) in block.chunks_exact_mut(s.h).zip(&row[x..]){col[y]=v;}
+        }
+    });
+}
+pub(super) fn notch_reuse(a:&[f64],s:Shape,fs:f64,detail:Option<&crate::crosshatch::PalBand>,prune:bool,buf:&mut NotchBuffers)->Vec<f64>{
     assert_eq!(a.len(),s.len());
     let p=Shape{h:s.h+48,w:s.w+192};
     let mask=pal_notch_mask(p,fs,detail);
@@ -859,11 +874,11 @@ fn packed_notch_impl(a:&[f64],s:Shape,fs:f64,detail:Option<&crate::crosshatch::P
          planner.plan_fft_forward(p.h),planner.plan_fft_inverse(p.h))
     });
     let x_indices:Vec<_>=(0..p.w).map(|x|index(x as isize-96,s.w,Boundary::Mirror)).collect();
-    let mut spectrum=vec![C::default();hs.len()];
+    let spectrum=&mut buf.spectrum; spectrum.resize(hs.len(),C::default());
     {
         // Pack two independent real rows into a complex FFT. Recover
         // their positive-frequency spectra via conjugate symmetry.
-        spectrum.par_chunks_mut(2*half).with_min_len(parallel_min_len()).enumerate()
+        spectrum.par_chunks_mut(2*half).with_min_len(parallel_min_len().max(4)).enumerate()
             .for_each_init(||(vec![C::default();p.w],vec![C::default();rf.get_inplace_scratch_len()]),|(row,scratch),(pair,dst)|{
                 let y=pair*2;
                 let sy=index(y as isize-24,s.h,Boundary::Mirror);
@@ -889,23 +904,22 @@ fn packed_notch_impl(a:&[f64],s:Shape,fs:f64,detail:Option<&crate::crosshatch::P
                 }
             });
     }
-    let mut columns=transpose(&spectrum,hs);
-    drop(spectrum);
+    let columns=&mut buf.columns; columns.resize(hs.len(),C::default());
+    tiled_transpose(spectrum,columns,hs);
     let scratch_len=cf.get_inplace_scratch_len().max(ci.get_inplace_scratch_len());
-    columns.par_chunks_mut(p.h).with_min_len(parallel_min_len()).enumerate()
+    columns.par_chunks_mut(p.h).with_min_len(parallel_min_len().max(4)).enumerate()
         .for_each_init(||vec![C::default();scratch_len],|scratch,(x,col)|{
             cf.process_with_scratch(col,scratch);
             for (y,v) in col.iter_mut().enumerate(){*v*=mask[y*p.w+x];}
             ci.process_with_scratch(col,scratch);
         });
-    let spectrum=transpose(&columns,hs.transpose());
-    drop(columns);
-    let mut out=vec![0.0;s.len()];
+    tiled_transpose(columns,spectrum,hs.transpose());
+    let mut out=std::mem::take(&mut buf.output);out.resize(s.len(),0.0);
     // Only the unpadded output rows need the final horizontal inverse.
     {
         // Recombine two Hermitian spectra as A + iB, then recover the
         // two real spatial rows from one inverse transform.
-        out.par_chunks_mut(2*s.w).with_min_len(parallel_min_len()).enumerate()
+        out.par_chunks_mut(2*s.w).with_min_len(parallel_min_len().max(4)).enumerate()
             .for_each_init(||(vec![C::default();p.w],vec![C::default();ri.get_inplace_scratch_len()]),|(row,scratch),(pair,dst)|{
                 let y=2*pair+24;
                 let a=&spectrum[y*half..(y+1)*half];
