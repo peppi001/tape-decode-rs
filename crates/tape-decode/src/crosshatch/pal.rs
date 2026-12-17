@@ -130,7 +130,7 @@ fn gradient_rows(lo:&[f64],s:Shape)->Vec<f64>{
 #[cfg_attr(test,derive(Clone))]
 pub struct Prepared {
     z:Vec<u16>, spatial:Vec<f64>, temporal:Temporal,
-    pub(crate) stage_seconds:[f64;4],
+    pub(crate) stage_seconds:[f64;5],
 }
 #[cfg_attr(test,derive(Clone))]
 struct Temporal {lo:Vec<f64>,ch:Vec<f64>,g:Vec<f64>,valid:Vec<f64>,edge:Vec<f64>,es:[Vec<C>;2]}
@@ -343,12 +343,14 @@ pub(super) fn prepare_with_strength(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,n
     let notch_seconds=began.elapsed().as_secs_f64();
     let began=Instant::now();
     let mut spatial=unified_spatial(&base,&ch,&amp,&unit,m,g);
+    let spatial_seconds=began.elapsed().as_secs_f64();
+    let began=Instant::now();
     if protect_edges && spatial_strength!=0.0 {
         super::detail::protect_spatial_edges(&base,&mut spatial,m,g);
     }
     if spatial_strength!=1.0 { for (v,&b) in spatial.iter_mut().zip(&base) {*v=b+(*v-b)*spatial_strength;} }
     drop(base);drop(unit);
-    let spatial_seconds=began.elapsed().as_secs_f64();
+    let detail_seconds=began.elapsed().as_secs_f64();
     let began=Instant::now();
     let lo=blur(&spatial,s,0.65,5.0,R);
     let weight=weights_rows(&ch,&amp,m,g,4200.0,7000.0,1000.0,2200.0);
@@ -362,7 +364,7 @@ pub(super) fn prepare_with_strength(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,n
     let (a,b)=combined_temporal_envelopes(&spatial,s,top,bottom,g.x0,g.x1);
     let temporal_seconds=began.elapsed().as_secs_f64();
     Prepared{z:y.to_vec(),spatial,temporal:Temporal{lo,ch,g:weight,valid,edge,es:[a,b]},
-        stage_seconds:[notch_seconds,analysis_seconds,spatial_seconds,temporal_seconds]}
+        stage_seconds:[notch_seconds,analysis_seconds,spatial_seconds,detail_seconds,temporal_seconds]}
 }
 pub(super) fn pair_similarity(p:&Prepared,n:&Prepared,d:usize,g:&Geometry)->Vec<f64>{
     let t=&p.temporal;

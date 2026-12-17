@@ -824,9 +824,21 @@ pub(crate) fn pal_detail_notch(a:&[f64],s:Shape,fs:f64,settings:&crate::crosshat
     pal_notch_packed_profile(a,s,fs,Some(settings))
 }
 fn pal_notch_packed_profile(a:&[f64],s:Shape,fs:f64,detail:Option<&crate::crosshatch::PalBand>)->Vec<f64>{
+    packed_notch_impl(a,s,fs,detail,true)
+}
+fn packed_notch_impl(a:&[f64],s:Shape,fs:f64,detail:Option<&crate::crosshatch::PalBand>,prune:bool)->Vec<f64>{
     assert_eq!(a.len(),s.len());
     let p=Shape{h:s.h+48,w:s.w+192};
-    let half=p.w/2+1;
+    let mask=pal_notch_mask(p,fs,detail);
+    // Drop only the trailing bins with exactly zero gain at every vertical
+    // frequency. Preserve the full FFT lengths and all nonzero coefficients.
+    let full_half=p.w/2+1;
+    let half=if prune {
+        mask.chunks_exact(p.w).map(|row|
+            row[..full_half].iter().rposition(|&v|v!=0.0).map_or(0,|x|x+1)
+        ).max().unwrap_or(0)
+    }else{full_half};
+    if half==0{return vec![0.0;s.len()]}
     let hs=Shape{h:p.h,w:half};
     let (rf,ri,cf,ci)=PAL_FFT_PLANNER.with(|planner|{
         let mut planner=planner.borrow_mut();
@@ -866,7 +878,6 @@ fn pal_notch_packed_profile(a:&[f64],s:Shape,fs:f64,detail:Option<&crate::crossh
     }
     let mut columns=transpose(&spectrum,hs);
     drop(spectrum);
-    let mask=pal_notch_mask(p,fs,detail);
     let scratch_len=cf.get_inplace_scratch_len().max(ci.get_inplace_scratch_len());
     columns.par_chunks_mut(p.h).with_min_len(parallel_min_len()).enumerate()
         .for_each_init(||vec![C::default();scratch_len],|scratch,(x,col)|{
@@ -888,7 +899,8 @@ fn pal_notch_packed_profile(a:&[f64],s:Shape,fs:f64,detail:Option<&crate::crossh
                 let (da,db)=dst.split_at_mut(s.w);
                 let b=if db.is_empty(){None}else{Some(&spectrum[(y+1)*half..(y+2)*half])};
                 let bin=|src:&[C],k:usize|{
-                    if k==0||(p.w%2==0&&k==p.w/2){C::new(src[k].re,0.0)}
+                    if k.min(p.w-k)>=half{C::default()}
+                    else if k==0||(p.w%2==0&&k==p.w/2){C::new(src[k].re,0.0)}
                     else if k<half{src[k]}else{src[p.w-k].conj()}
                 };
                 for (k,v) in row.iter_mut().enumerate(){
@@ -908,6 +920,25 @@ fn pal_notch_packed_profile(a:&[f64],s:Shape,fs:f64,detail:Option<&crate::crossh
 mod packed_notch_tests{
     use super::*;
     #[test]
+    #[ignore = "Release-mode throughput measurement"]
+    fn performance_reference_notch(){
+        let s=Shape{h:286,w:922};
+        let a:Vec<_>=(0..s.len()).map(|i|30000.0+(i*71%1000) as f64).collect();
+        let pool=rayon::ThreadPoolBuilder::new().num_threads(8).build().unwrap();
+        pool.install(||{
+            let mut times=[Vec::new(),Vec::new()];
+            for i in 0..22 {
+                for j in [i%2,1-i%2] {
+                    let start=std::time::Instant::now();
+                    std::hint::black_box(packed_notch_impl(&a,s,17.734375,None,j==1));
+                    if i>=2 {times[j].push(start.elapsed().as_secs_f64()*1000.0);}
+                }
+            }
+            let [old,new]=times.map(|mut v|{v.sort_by(f64::total_cmp);v[10]});
+            eprintln!("Notch median: reference {old:.3} ms, optimized {new:.3} ms, {:.2}x",old/new);
+        });
+    }
+    #[test]
     fn packed_spectrum_matches_full_notch(){
         for s in [Shape{h:11,w:31},Shape{h:12,w:32},Shape{h:286,w:922}]{
             let a:Vec<f64>=(0..s.len()).map(|i|
@@ -915,6 +946,8 @@ mod packed_notch_tests{
             ).collect();
             let reference=pal_notch(&a,s,17.734375);
             let packed=pal_notch_packed(&a,s,17.734375);
+            let dense=packed_notch_impl(&a,s,17.734375,None,false);
+            assert!(packed.iter().zip(dense).all(|(a,b)|a.to_bits()==b.to_bits()));
             let max=reference.iter().zip(&packed).map(|(x,y)|(x-y).abs()).fold(0.0_f64,f64::max);
             assert!(max<1e-6,"Packed spectrum error: {max}");
             assert!(reference.iter().any(|v|v.abs()>1.0));

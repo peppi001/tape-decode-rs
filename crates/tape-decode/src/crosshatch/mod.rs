@@ -165,7 +165,7 @@ struct Entry {
 }
 struct History {loc:u64,meta:FieldMeta,prepared:Prepared}
 #[derive(Default)]
-struct Timings {fields:usize, prepare:Duration, finish:Duration, deringing:Duration, chroma:Duration}
+struct Timings {fields:usize, prepared_count:usize, stages:[f64;5], prepare:Duration, finish:Duration, deringing:Duration, chroma:Duration}
 pub struct Stream {config:Config,pending:VecDeque<Entry>,history:VecDeque<History>,timings:Timings}
 impl Stream {
     pub fn new(config:Config)->Self {Self{config,pending:VecDeque::new(),history:VecDeque::new(),timings:Timings::default()}}
@@ -176,6 +176,10 @@ impl Stream {
         if t.fields==0{return;}
         let ms=|d:Duration|d.as_secs_f64()*1000.0/t.fields as f64;
         tracing::info!("Restoration timing ({} fields, ms/field): crosshatch prepare {:.3}, temporal/merge {:.3}, deringing {:.3}, chroma alignment {:.3}",t.fields,ms(t.prepare),ms(t.finish),ms(t.deringing),ms(t.chroma));
+        if t.prepared_count>0 {
+            let [notch,analysis,spatial,detail,temporal]=t.stages.map(|s|1000.0*s/t.prepared_count as f64);
+            tracing::info!("Extreme prepare ({} fields, ms/field): analysis {:.3}, notch {:.3}, spatial {:.3}, detail/mix {:.3}, temporal prep {:.3}",t.prepared_count,analysis,notch,spatial,detail,temporal);
+        }
     }
     pub fn push(&mut self,field:Field)->Result<Option<Field>> {
         let g=&self.config.geometry;let s=&self.config.settings;
@@ -208,6 +212,10 @@ impl Stream {
             },
         };
         self.timings.prepare+=began.elapsed();
+        if let Prepared::Extreme(p)=&prepared {
+            self.timings.prepared_count+=1;
+            for (sum,seconds) in self.timings.stages.iter_mut().zip(p.stage_seconds){*sum+=seconds;}
+        }
         self.pending.push_back(Entry{field,meta,prepared,past_similarity:[None,None]});
         if self.pending.len()>(if self.config.extreme(){4}else{0}) {Ok(self.pop())}else{Ok(None)}
     }
