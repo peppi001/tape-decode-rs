@@ -131,7 +131,14 @@ and its second harmonic, half-widths 140/150 kHz, line phases 0.25/0.5,
 strengths 0.85/0.90. Both use line radius 8, chroma threshold 300, ramp 1500,
 and maximum correction 2500 ADC codes. `pal-extreme` retains the full
 spatial/temporal DSP from the GUI (79906aa, ultimately vhs-crosshatch-fix
-15ea03d), unchanged.
+15ea03d), unchanged. The experimental `pal-extreme-detail` preset retains
+the same notch, spatial harmonic and temporal suppression strengths while
+protecting resolved luma edges from the spatial subtraction. It restores only
+the vertically coherent part of the spatial correction near detected luma
+edges, before final quantization. It is not a sharpening or denoising pass.
+
+To compare both presets, keep every other decode option the same and replace
+`--crosshatch pal-extreme` with `--crosshatch pal-extreme-detail`.
 
 Use `--crosshatch-settings '{"mix":0.8}'` for overall strength, or
 `--crosshatch-settings '{"fast":{"max_correction":2000}}'` for fast-specific
@@ -141,7 +148,7 @@ line_radius (even 2..12), strength (0..1). The old FFT-specific pal.bands
 overrides are rejected for fast presets; use fast.bands instead. NTSC
 fundamental and second scale the original band strengths when no custom
 fast.bands are specified. The notch/spatial/temporal strengths apply to
-pal-extreme only. Crosshatch and chroma alignment require chroma output
+pal-extreme and pal-extreme-detail only. Crosshatch and chroma alignment require chroma output
 and matching PAL/NTSC geometry; fast crosshatch requires VHS-like color-under.
 
 Chroma Alignment defaults to -2.75 TBC samples, 0% color edge enhancement,

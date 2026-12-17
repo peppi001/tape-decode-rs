@@ -6,6 +6,7 @@ mod fast;
 #[cfg(test)]
 mod ntsc;
 mod pal;
+mod detail;
 mod settings;
 mod chroma_adjust;
 mod deringing;
@@ -78,7 +79,7 @@ fn gate(g:&Geometry,m:&FieldMeta,i:usize)->f64{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Deserialize,Serialize)]
 #[serde(rename_all="snake_case")]
-pub enum Preset {Off,PalDefault,PalExtreme,NtscDefault}
+pub enum Preset {Off,PalDefault,PalExtreme,PalExtremeDetail,NtscDefault}
 #[derive(Clone,Debug,Deserialize,Serialize)]
 #[serde(default,deny_unknown_fields)]
 pub struct Settings {
@@ -114,7 +115,7 @@ impl Config {
         let sys=&request.decode_profile.sys_params;
         let system=match sys.color_system {ColorSystem::Pal=>System::PAL,ColorSystem::Ntsc=>System::NTSC,_=>anyhow::bail!("Post-TBC restoration requires PAL or NTSC")};
         ensure!(!(cross_active||chroma.active())||(spec.decodes_chroma()&&!request.skip_chroma),"Crosshatch and Chroma Alignment need decoded chroma");
-        ensure!(!cross_active||matches!((system,settings.preset),(System::PAL,Preset::PalDefault|Preset::PalExtreme)|(System::NTSC,Preset::NtscDefault)),
+        ensure!(!cross_active||matches!((system,settings.preset),(System::PAL,Preset::PalDefault|Preset::PalExtreme|Preset::PalExtremeDetail)|(System::NTSC,Preset::NtscDefault)),
             "Crosshatch preset does not match the capture standard");
         let rate=sys.outlinelen as f64*1e6/sys.line_period;
         let x=|us:f64|->Result<usize>{Ok(usize::try_from((us*rate/1e6-1.4).round_ties_even() as i64)?)};
@@ -124,7 +125,7 @@ impl Config {
             ensure!(settings.pal==PalSettings::default(),
                 "The old FFT pal.bands settings are not supported by fast crosshatch; use fast.bands");
             ensure!(settings.notch==1.0&&settings.spatial==1.0&&settings.temporal==1.0,
-                "Notch, spatial and temporal strengths apply only to pal-extreme");
+                "Notch, spatial and temporal strengths apply only to pal-extreme and pal-extreme-detail");
             let carrier=request.decode_profile.decoder_params.color_under_carrier;
             ensure!((600_000.0..=660_000.0).contains(&carrier),"Fast crosshatch requires a VHS-like color-under carrier");
             let pal=system==System::PAL;
@@ -154,7 +155,7 @@ impl Config {
         };
         Ok(Some(Self{settings,geometry,spf:spec.samples_per_field(),chroma,deringing,fast}))
     }
-    fn extreme(&self)->bool { self.settings.preset==Preset::PalExtreme }
+    fn extreme(&self)->bool { matches!(self.settings.preset,Preset::PalExtreme|Preset::PalExtremeDetail) }
 }
 enum Prepared {Bypass,Single(Vec<u16>),Extreme(pal::Prepared)}
 struct Entry {field:Field,meta:FieldMeta,prepared:Prepared}
@@ -196,9 +197,10 @@ impl Stream {
                     Prepared::Single(out)
                 } else {Prepared::Bypass}
             },
-            Preset::PalExtreme=>{
+            Preset::PalExtreme|Preset::PalExtremeDetail=>{
                 let c=field.chroma().context("Crosshatch Remover received no chroma")?;
-                dsp::with_fft_gaussian(true,||Prepared::Extreme(pal::prepare_with_strength(y,c,&meta,g,s.notch,s.spatial)))
+                let protect_edges=s.preset==Preset::PalExtremeDetail;
+                dsp::with_fft_gaussian(true,||Prepared::Extreme(pal::prepare_with_strength(y,c,&meta,g,s.notch,s.spatial,protect_edges)))
             },
         };
         self.timings.prepare+=began.elapsed();
@@ -312,14 +314,16 @@ mod tests {
     #[test]
     fn extreme_short_stream_flushes_every_field_in_order() {
         let g=Geometry{system:System::PAL,width:1135,height:313,sample_rate:17734375.0,x0:185,x1:1107};
-        let cfg=Config{settings:Settings{preset:Preset::PalExtreme,..Default::default()},geometry:g.clone(),spf:800001,fast:None,
-            chroma:ChromaSettings::default(),deringing:DeringingSettings::default()};
-        let mut s=Stream::new(cfg);
-        assert!(s.push(test_field(&g,1)).unwrap().is_none());
-        let out=s.pop().unwrap();
-        assert_eq!(out.inner.info.seq_no,1);
-        assert_eq!(out.luma().len(),g.samples());
-        assert!(s.is_empty());
+        for preset in [Preset::PalExtreme,Preset::PalExtremeDetail] {
+            let cfg=Config{settings:Settings{preset,..Default::default()},geometry:g.clone(),spf:800001,
+                chroma:ChromaSettings::default(),deringing:DeringingSettings::default(),fast:None};
+            let mut s=Stream::new(cfg);
+            assert!(s.push(test_field(&g,1)).unwrap().is_none());
+            let out=s.pop().unwrap();
+            assert_eq!(out.inner.info.seq_no,1);
+            assert_eq!(out.luma().len(),g.samples());
+            assert!(s.is_empty());
+        }
     }
     #[test]
     fn fast_presets_dispatch_to_original_algorithm() {

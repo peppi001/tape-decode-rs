@@ -314,9 +314,9 @@ pub(super) fn correct_detail(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,settings
     (out,[analysis,notch,correction+began.elapsed().as_secs_f64()])
 }
 pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry)->Prepared{
-    prepare_with_strength(y,c,m,g,1.0,1.0)
+    prepare_with_strength(y,c,m,g,1.0,1.0,false)
 }
-pub(super) fn prepare_with_strength(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,notch_strength:f64,spatial_strength:f64)->Prepared{
+pub(super) fn prepare_with_strength(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,notch_strength:f64,spatial_strength:f64,protect_edges:bool)->Prepared{
     let s=g.shape();
     let began=Instant::now();
     // One chroma confidence estimate for notch, spatial and temporal gates.
@@ -341,6 +341,9 @@ pub(super) fn prepare_with_strength(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,n
     let notch_seconds=began.elapsed().as_secs_f64();
     let began=Instant::now();
     let mut spatial=unified_spatial(&base,&ch,&amp,&unit,m,g);
+    if protect_edges && spatial_strength!=0.0 {
+        super::detail::protect_spatial_edges(&base,&mut spatial,m,g);
+    }
     if spatial_strength!=1.0 { for (v,&b) in spatial.iter_mut().zip(&base) {*v=b+(*v-b)*spatial_strength;} }
     drop(base);drop(unit);
     let spatial_seconds=began.elapsed().as_secs_f64();
@@ -436,8 +439,13 @@ mod tests{
             assert_eq!(a,b);
             for i in 0..s.len(){if crate::crosshatch::gate(&g,&m,i)==0.0{assert_eq!(a[i],y[i]);}}
             assert!(a.iter().zip(&y).any(|(a,b)|a!=b));
-            let bypass=prepare_with_strength(&y,&c,&m,&g,0.0,0.0);
+            let bypass=prepare_with_strength(&y,&c,&m,&g,0.0,0.0,false);
             assert_eq!(finish_with_strength(&bypass,&[(&bypass,2)],&g,0.0),y);
+            let detail=prepare_with_strength(&y,&c,&m,&g,1.0,1.0,true);
+            let corrected=finish(&detail,&[(&detail,2)],&g);
+            for i in 0..s.len(){if crate::crosshatch::gate(&g,&m,i)==0.0{assert_eq!(corrected[i],y[i]);}}
+            let bypass_detail=prepare_with_strength(&y,&c,&m,&g,0.0,0.0,true);
+            assert_eq!(finish_with_strength(&bypass_detail,&[(&bypass_detail,2)],&g,0.0),y);
         });
     }
 }
