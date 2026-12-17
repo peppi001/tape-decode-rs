@@ -166,9 +166,9 @@ struct Entry {
 struct History {loc:u64,meta:FieldMeta,prepared:Prepared}
 #[derive(Default)]
 struct Timings {fields:usize, prepared_count:usize, stages:[f64;5], prepare:Duration, finish:Duration, deringing:Duration, chroma:Duration}
-pub struct Stream {config:Config,pending:VecDeque<Entry>,history:VecDeque<History>,timings:Timings}
+pub struct Stream {workspace:pal::Workspace,config:Config,pending:VecDeque<Entry>,history:VecDeque<History>,timings:Timings}
 impl Stream {
-    pub fn new(config:Config)->Self {Self{config,pending:VecDeque::new(),history:VecDeque::new(),timings:Timings::default()}}
+    pub fn new(config:Config)->Self {Self{workspace:pal::Workspace::default(),config,pending:VecDeque::new(),history:VecDeque::new(),timings:Timings::default()}}
     pub fn is_empty(&self)->bool {self.pending.is_empty()}
     /// Average wall time spent in each restoration stage (not CPU time).
     pub fn log_timings(&self) {
@@ -208,7 +208,7 @@ impl Stream {
             Preset::PalExtreme|Preset::PalExtremeDetail=>{
                 let c=field.chroma().context("Crosshatch Remover received no chroma")?;
                 let protect_edges=s.preset==Preset::PalExtremeDetail;
-                dsp::with_fft_gaussian(true,||Prepared::Extreme(pal::prepare_with_strength(y,c,&meta,g,s.notch,s.spatial,protect_edges)))
+                dsp::with_fft_gaussian(true,||Prepared::Extreme(pal::prepare_reusing(&mut self.workspace,y,c,&meta,g,s.notch,s.spatial,protect_edges)))
             },
         };
         self.timings.prepare+=began.elapsed();
@@ -301,7 +301,11 @@ impl Stream {
         }
         if self.config.extreme(){
             self.history.push_back(History{loc,meta,prepared});
-            if self.history.len()>4 {self.history.pop_front();}
+            if self.history.len()>4 {
+                if let Some(History{prepared:Prepared::Extreme(p),..})=self.history.pop_front(){
+                    self.workspace.retired=Some(p);
+                }
+            }
         }
         self.timings.fields+=1;
         if self.timings.fields%500==0{self.log_timings();}

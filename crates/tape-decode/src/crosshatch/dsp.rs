@@ -450,8 +450,21 @@ pub fn gaussian<T:GaussianSample>(a:&[T],s:Shape,sigma:f64,vertical:bool,b:Bound
     if !vertical && sigma>=8.0 && s.w>=128 && FFT_GAUSSIAN.with(Cell::get){
         return gaussian_fft(a,s,sigma,b,&weights);
     }
-    let r=radius as usize;
-    let mut out=vec![T::default();s.len()];
+    fir_into(a,s,b,vertical,&weights,Vec::new())
+}
+// Reuse a full field when both passes overwrite every destination sample.
+pub(super) fn real_fir_into(a:&[f64],s:Shape,sigma:f64,vertical:bool,dst:Vec<f64>)->Vec<f64>{
+    assert_eq!(a.len(),s.len());
+    assert!(sigma>0.0 && sigma<8.0);
+    let radius=(4.0*sigma+0.5) as isize;
+    let mut weights:Vec<_>=(-radius..=radius).map(|j|(-0.5*(j as f64/sigma).powi(2)).exp()).collect();
+    let sum:f64=weights.iter().sum();for v in &mut weights{*v/=sum;}
+    fir_into(a,s,Boundary::Reflect,vertical,&weights,dst)
+}
+fn fir_into<T:GaussianSample>(a:&[T],s:Shape,b:Boundary,vertical:bool,weights:&[f64],mut out:Vec<T>)->Vec<T>{
+    let r=weights.len()/2;
+    let radius=r as isize;
+    out.resize(s.len(),T::default());
     if vertical {
         // Read contiguous row segments directly, avoiding two full transposes.
         // Reflected/nearest/mirrored indices retain the original tap order.

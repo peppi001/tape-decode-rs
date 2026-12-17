@@ -60,13 +60,13 @@ fn phase_rows(ch:&[f64],m:&FieldMeta,g:&Geometry,threshold:f64)->Vec<bool>{
     }
     needed
 }
-fn masked_envelope(input:&[u16],s:Shape,cycles:f64,sigma:f64,needed:&[bool])->Vec<C>{
+fn masked_envelope(mut out:Vec<C>,input:&[u16],s:Shape,cycles:f64,sigma:f64,needed:&[bool])->Vec<C>{
     let carr=carrier(s.w,cycles);
     let filter=ComplexRowFilter::new(s.w,sigma,R);
-    let mut out=vec![C::default();s.len()];
+    out.resize(s.len(),C::default());
     out.par_chunks_mut(s.w).with_min_len(parallel_min_len().max(4)).enumerate()
         .for_each_init(||(vec![C::default();s.w],filter.scratch()),|(row,scratch),(r,dst)|{
-            if !needed[r]{return}
+            if !needed[r]{dst.fill(C::default());return}
             for ((v,&a),&c) in row.iter_mut().zip(&input[r*s.w..(r+1)*s.w]).zip(&carr){*v=c*(a as f64);}
             filter.apply(row,dst,scratch);
             for v in dst{*v=*v*2.0;}
@@ -75,13 +75,13 @@ fn masked_envelope(input:&[u16],s:Shape,cycles:f64,sigma:f64,needed:&[bool])->Ve
 }
 // Compute the original geometric gate once per column and validity once
 // per row. The multiplication order is identical to the scalar reference.
-fn weights_rows(ch:&[f64],amp:&[f64],m:&FieldMeta,g:&Geometry,ct:f64,cs:f64,at:f64,as_:f64)->Vec<f64>{
+fn weights_rows(mut out:Vec<f64>,ch:&[f64],amp:&[f64],m:&FieldMeta,g:&Geometry,ct:f64,cs:f64,at:f64,as_:f64)->Vec<f64>{
     let s=g.shape();
     let (top,bottom)=g.bounds();
     let taper:Vec<f64>=(g.x0..g.x1).map(|x|
         ((x-g.x0) as f64/12.0).min(1.0)*((g.x1-x) as f64/12.0).min(1.0)
     ).collect();
-    let mut out=vec![0.0;s.len()];
+    out.resize(s.len(),0.0);out.fill(0.0);
     out.par_chunks_mut(s.w).with_min_len(parallel_min_len().max(4)).enumerate()
         .skip(top).take(bottom-top).for_each(|(r,dst)|{
             if !valid_row(m,r){return}
@@ -96,9 +96,8 @@ fn weights_rows(ch:&[f64],amp:&[f64],m:&FieldMeta,g:&Geometry,ct:f64,cs:f64,at:f
 // Generate the line-mode amplitude and normalized phase together.
 // The same magnitude feeds the Gaussian amplitude estimate and the
 // phase denominator; no reciprocal multiplication or FMA is introduced.
-fn phase_and_unit(a:&[C],s:Shape)->(Vec<f64>,Vec<C>){
-    let mut amp=vec![0.0;s.len()];
-    let mut unit=vec![C::default();s.len()];
+fn phase_and_unit(mut amp:Vec<f64>,mut unit:Vec<C>,a:&[C],s:Shape)->(Vec<f64>,Vec<C>){
+    amp.resize(s.len(),0.0);unit.resize(s.len(),C::default());
     amp.par_chunks_mut(s.w).with_min_len(parallel_min_len().max(4)).zip(unit.par_chunks_mut(s.w)).enumerate().for_each(|(r,(dst,phase))|{
         let center=&a[r*s.w..(r+1)*s.w];
         let f=(r+2)%s.h;let b=(r+s.h-2)%s.h;
@@ -112,8 +111,8 @@ fn phase_and_unit(a:&[C],s:Shape)->(Vec<f64>,Vec<C>){
     });
     (amp,unit)
 }
-fn gradient_rows(lo:&[f64],s:Shape)->Vec<f64>{
-    let mut out=vec![0.0;s.len()];
+fn gradient_rows(mut out:Vec<f64>,lo:&[f64],s:Shape)->Vec<f64>{
+    out.resize(s.len(),0.0);
     out.par_chunks_mut(s.w).with_min_len(parallel_min_len().max(4)).enumerate().for_each(|(r,dst)|{
         let t=r.saturating_sub(1);let b=(r+1).min(s.h-1);
         let row=&lo[r*s.w..(r+1)*s.w];
@@ -133,11 +132,12 @@ pub struct Prepared {
     pub(crate) stage_seconds:[f64;5],
 }
 #[cfg_attr(test,derive(Clone))]
+#[derive(Default)]
 struct Temporal {lo:Vec<f64>,ch:Vec<f64>,g:Vec<f64>,valid:Vec<f64>,edge:Vec<f64>,es:[Vec<C>;2]}
 
-fn unified_spatial(base:&[f64],ch:&[f64],amp:&[f64],unit:&[C],m:&FieldMeta,g:&Geometry)->Vec<f64>{
+fn unified_spatial(mut out:Vec<f64>,phase_gate:&[f64],base:&[f64],ch:&[f64],unit:&[C],m:&FieldMeta,g:&Geometry)->Vec<f64>{
     let s=g.shape();
-    let phase_gate=weights_rows(ch,amp,m,g,3500.0,8500.0,850.0,2300.0);
+
     let taper=spatial_taper(g);
     let fixed=[(0.627,19.0,0.35,300.0),(1.26,13.0,0.87,300.0),(2.51,9.0,0.97,220.0)];
     let adaptive=[(1,10.0,0.45),(2,9.0,0.95),(3,7.0,0.90)];
@@ -146,7 +146,7 @@ fn unified_spatial(base:&[f64],ch:&[f64],amp:&[f64],unit:&[C],m:&FieldMeta,g:&Ge
     let multi=MultiEnvelopePlan::<3>::new(s.w,fixed.map(|(f,sigma,_,_)|(f/FS,sigma)));
     let af=adaptive.map(|(_,sigma,_)|ComplexRowFilter::new(s.w,sigma,R));
     let (top,bottom)=g.bounds();
-    let mut out=base.to_vec();
+    out.resize(base.len(),0.0);out.copy_from_slice(base);
     out.par_chunks_mut(s.w).with_min_len(parallel_min_len().max(4)).enumerate().skip(top).take(bottom-top)
         .for_each_init(||{
             let as_:[ComplexRowScratch;3]=std::array::from_fn(|i|af[i].scratch());
@@ -215,10 +215,11 @@ fn unified_spatial(base:&[f64],ch:&[f64],amp:&[f64],unit:&[C],m:&FieldMeta,g:&Ge
 // Finite Gaussian filtering with reflected boundaries.
  // Pack two real amplitude rows to avoid a separate complex transform
  // for each real row; the vertical FIR retains its original tap order.
-fn analysis_blur_packed(a:&[f64],s:Shape,sy:f64,sx:f64)->Vec<f64>{
-    let a=gaussian(a,s,sy,true,R);
+fn analysis_blur_packed(mut out:Vec<f64>,tmp:&mut Vec<f64>,a:&[f64],s:Shape,sy:f64,sx:f64)->Vec<f64>{
+    *tmp=real_fir_into(a,s,sy,true,std::mem::take(tmp));
+    let a=&*tmp;
     let filter=ComplexRowFilter::new_fft(s.w,sx,R);
-    let mut out=vec![0.0;s.len()];
+    out.resize(s.len(),0.0);
     out.par_chunks_mut(2*s.w).with_min_len(parallel_min_len().max(4)).zip(a.par_chunks(2*s.w))
         .for_each_init(||(vec![C::default();s.w],vec![C::default();s.w],filter.scratch()),|(input,output,scratch),(dst,src)|{
             let (a,b)=src.split_at(s.w);
@@ -230,21 +231,24 @@ fn analysis_blur_packed(a:&[f64],s:Shape,sy:f64,sx:f64)->Vec<f64>{
         });
     out
 }
-fn combined_temporal_envelopes(input:&[f64],s:Shape,top:usize,bottom:usize,x0:usize,x1:usize)->(Vec<C>,Vec<C>){
+fn combined_temporal_envelopes([mut a,mut b]:[Vec<C>;2],input:&[f64],s:Shape,top:usize,bottom:usize,x0:usize,x1:usize)->(Vec<C>,Vec<C>){
     let plan=CombinedTemporalPlan::new(s.w,x0,x1,[(1.881/FS,9.0),(3.135/FS,8.0)]);
-    let mut a=vec![C::default();s.len()];let mut b=vec![C::default();s.len()];
+    a.resize(s.len(),C::default());b.resize(s.len(),C::default());
     a.par_chunks_mut(s.w).with_min_len(parallel_min_len().max(4)).zip(b.par_chunks_mut(s.w)).zip(input.par_chunks(s.w)).enumerate()
         .for_each_init(||plan.scratch(),|scratch,(r,((a,b),row))|{
-            if r>=top&&r<bottom{plan.apply(row,a,b,scratch);}
+            if r>=top&&r<bottom{
+                for dst in [&mut *a,&mut *b]{dst[..x0].fill(C::default());dst[x1..].fill(C::default());}
+                plan.apply(row,a,b,scratch);
+            }else{a.fill(C::default());b.fill(C::default());}
         });
     (a,b)
 }
 // Fuse chroma modulation, horizontal filtering and magnitude in a
 // row-local loop; avoid a full-field complex chroma intermediate.
-fn chroma_magnitude_rows(c:&[u16],s:Shape)->Vec<f64>{
+fn chroma_magnitude_rows(mut out:Vec<f64>,c:&[u16],s:Shape)->Vec<f64>{
     let carr=carrier(s.w,0.25);
     let filter=ComplexRowFilter::new_fft(s.w,6.0,R);
-    let mut out=vec![0.0;s.len()];
+    out.resize(s.len(),0.0);
     out.par_chunks_mut(s.w).with_min_len(parallel_min_len().max(4)).zip(c.par_chunks(s.w))
         .for_each_init(||(vec![C::default();s.w],vec![C::default();s.w],filter.scratch()),
             |(row,e,scratch),(dst,src)|{
@@ -259,17 +263,19 @@ fn chroma_magnitude_rows(c:&[u16],s:Shape)->Vec<f64>{
 // contributing to the amplitude Gaussian (radius 6), and the +/-2
 // line-mode neighbors. Chroma, fixed harmonics and temporal neighbor
 // envelopes are never omitted on the basis of the current gate.
-fn sparse_analysis(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry)->(Vec<f64>,Vec<f64>,Vec<C>){
+fn sparse_analysis(work:&mut Workspace,ch:Vec<f64>,y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry)->(Vec<f64>,Vec<f64>,Vec<C>){
     let s=g.shape();
-    let ch=analysis_blur_packed(&chroma_magnitude_rows(c,s),s,1.2,5.0);
+    work.raw=chroma_magnitude_rows(std::mem::take(&mut work.raw),c,s);
+    let ch=analysis_blur_packed(ch,&mut work.tmp,&work.raw,s,1.2,5.0);
     let needed=phase_rows(&ch,m,g,3500.0);
     if !needed.iter().any(|&v|v){
         return (ch,vec![0.0;s.len()],vec![C::default();s.len()]);
     }
-    let e=masked_envelope(y,s,1.254/FS,9.0,&needed);
-    let (raw_amp,unit)=phase_and_unit(&e,s);
-    drop(e);
-    let amp=analysis_blur_packed(&raw_amp,s,1.4,6.0);
+    let e=masked_envelope(std::mem::take(&mut work.envelope),y,s,1.254/FS,9.0,&needed);
+    let (raw_amp,unit)=phase_and_unit(std::mem::take(&mut work.raw),std::mem::take(&mut work.unit),&e,s);
+    work.envelope=e;
+    let amp=analysis_blur_packed(std::mem::take(&mut work.amp),&mut work.tmp,&raw_amp,s,1.4,6.0);
+    work.raw=raw_amp;
     (ch,amp,unit)
 }
 /// Independent, chroma-gated notches in ascending harmonic order.
@@ -279,7 +285,7 @@ pub(super) fn correct_detail(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,settings
     if !settings.bands.iter().any(|b|b.enabled&&b.strength>0.0){return (y.to_vec(),[0.0;3])}
     let s=g.shape();
     let began=Instant::now();
-    let ch=analysis_blur_packed(&chroma_magnitude_rows(c,s),s,1.2,5.0);
+    let ch=analysis_blur_packed(Vec::new(),&mut Vec::new(),&chroma_magnitude_rows(Vec::new(),c,s),s,1.2,5.0);
     let analysis=began.elapsed().as_secs_f64();
     let crop=Shape{h:286,w:g.x1-g.x0};
     let mut a=Vec::with_capacity(crop.len());
@@ -315,21 +321,32 @@ pub(super) fn correct_detail(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,settings
     }
     (out,[analysis,notch,correction+began.elapsed().as_secs_f64()])
 }
+// Scratch belongs to a single stream. Only retired history may be recycled.
+#[derive(Default)]
+pub(super) struct Workspace {
+    raw:Vec<f64>,tmp:Vec<f64>,amp:Vec<f64>,base:Vec<f64>,gate:Vec<f64>,
+    unit:Vec<C>,envelope:Vec<C>,crop:Vec<f64>,pub(super) retired:Option<Prepared>,
+}
 pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry)->Prepared{
     prepare_with_strength(y,c,m,g,1.0,1.0,false)
 }
 pub(super) fn prepare_with_strength(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,notch_strength:f64,spatial_strength:f64,protect_edges:bool)->Prepared{
+    prepare_reusing(&mut Workspace::default(),y,c,m,g,notch_strength,spatial_strength,protect_edges)
+}
+pub(super) fn prepare_reusing(work:&mut Workspace,y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,notch_strength:f64,spatial_strength:f64,protect_edges:bool)->Prepared{
+    use std::mem::take;
+    let (mut z,spare,old)=work.retired.take().map(|p|(p.z,p.spatial,p.temporal)).unwrap_or_default();
     let s=g.shape();
     let began=Instant::now();
     // One chroma confidence estimate for notch, spatial and temporal gates.
-    let (ch,amp,unit)=sparse_analysis(y,c,m,g);
+    let (ch,amp,unit)=sparse_analysis(work,old.ch,y,c,m,g);
     let analysis_seconds=began.elapsed().as_secs_f64();
     let began=Instant::now();
     let crop=Shape{h:286,w:g.x1-g.x0};
-    let mut a=Vec::with_capacity(crop.len());
+    let a=&mut work.crop;a.clear();
     for r in 24..310{a.extend(y[r*s.w+g.x0..r*s.w+g.x1].iter().map(|&v|v as f64));}
     let q=pal_notch_packed(&a,crop,FS);
-    let mut base=real(y);
+    let base=&mut work.base;base.clear();base.extend(y.iter().map(|&v|v as f64));
     let (top,bottom)=g.bounds();
     for yy in 0..crop.h{
         let r=yy+24;
@@ -342,28 +359,35 @@ pub(super) fn prepare_with_strength(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,n
     }
     let notch_seconds=began.elapsed().as_secs_f64();
     let began=Instant::now();
-    let mut spatial=unified_spatial(&base,&ch,&amp,&unit,m,g);
+    work.gate=weights_rows(take(&mut work.gate),&ch,&amp,m,g,3500.0,8500.0,850.0,2300.0);
+    let mut spatial=unified_spatial(spare,&work.gate,base,&ch,&unit,m,g);
     let spatial_seconds=began.elapsed().as_secs_f64();
     let began=Instant::now();
     if protect_edges && spatial_strength!=0.0 {
         super::detail::protect_spatial_edges(&base,&mut spatial,m,g);
     }
-    if spatial_strength!=1.0 { for (v,&b) in spatial.iter_mut().zip(&base) {*v=b+(*v-b)*spatial_strength;} }
-    drop(base);drop(unit);
+    if spatial_strength!=1.0 { for (v,&b) in spatial.iter_mut().zip(base.iter()) {*v=b+(*v-b)*spatial_strength;} }
+    work.unit=unit;
     let detail_seconds=began.elapsed().as_secs_f64();
     let began=Instant::now();
-    let lo=blur(&spatial,s,0.65,5.0,R);
-    let weight=weights_rows(&ch,&amp,m,g,4200.0,7000.0,1000.0,2200.0);
-    let mut valid=vec![0.0;s.len()];
-    for (r,row) in valid.chunks_mut(s.w).enumerate(){if valid_row(m,r){row.fill(1.0);}}
-    let edge=if weight.iter().all(|&v|v==0.0){vec![1.0;s.len()]}else{
-        map(&blur(&gradient_rows(&lo,s),s,1.0,3.0,R),|v|1.0/(1.0+(v/1900.0).powi(2)))
-    };
+    work.tmp=real_fir_into(&spatial,s,0.65,true,take(&mut work.tmp));
+    let lo=real_fir_into(&work.tmp,s,5.0,false,old.lo);
+    let weight=weights_rows(old.g,&ch,&amp,m,g,4200.0,7000.0,1000.0,2200.0);
+    work.amp=amp;
+    let valid=(0..s.h).map(|r|if valid_row(m,r){1.0}else{0.0}).collect();
+    let mut edge=old.edge;
+    if weight.iter().all(|&v|v==0.0){edge.resize(s.len(),1.0);edge.fill(1.0);}else{
+        work.raw=gradient_rows(take(&mut work.raw),&lo,s);
+        work.tmp=real_fir_into(&work.raw,s,1.0,true,take(&mut work.tmp));
+        edge=real_fir_into(&work.tmp,s,3.0,false,edge);
+        edge.par_iter_mut().with_min_len(parallel_min_len().max(4096)).for_each(|v|*v=1.0/(1.0+(*v/1900.0).powi(2)));
+    }
     // These are estimates of the remaining temporal harmonics on the
     // unquantized spatial signal. Keep all neighboring active rows.
-    let (a,b)=combined_temporal_envelopes(&spatial,s,top,bottom,g.x0,g.x1);
+    let (a,b)=combined_temporal_envelopes(old.es,&spatial,s,top,bottom,g.x0,g.x1);
     let temporal_seconds=began.elapsed().as_secs_f64();
-    Prepared{z:y.to_vec(),spatial,temporal:Temporal{lo,ch,g:weight,valid,edge,es:[a,b]},
+    z.clear();z.extend_from_slice(y);
+    Prepared{z,spatial,temporal:Temporal{lo,ch,g:weight,valid,edge,es:[a,b]},
         stage_seconds:[notch_seconds,analysis_seconds,spatial_seconds,detail_seconds,temporal_seconds]}
 }
 pub(super) fn pair_similarity(p:&Prepared,n:&Prepared,d:usize,g:&Geometry)->Vec<f64>{
@@ -399,7 +423,7 @@ pub(super) fn finish_cached_with_strength(p:&Prepared,neighbors:&[(&Prepared,usi
             let mut weights=[0.0;4];
             let mut sum=0.8;
             for (k,(n,d,w)) in neighbors.iter().enumerate(){
-                weights[k]=w[i]*n.valid[i]*d;
+                weights[k]=w[i]*n.valid[r]*d;
                 sum+=weights[k];
             }
             let mut corr=0.0;
@@ -450,6 +474,37 @@ mod tests{
             for i in 0..s.len(){if crate::crosshatch::gate(&g,&m,i)==0.0{assert_eq!(corrected[i],y[i]);}}
             let bypass_detail=prepare_with_strength(&y,&c,&m,&g,0.0,0.0,true);
             assert_eq!(finish_with_strength(&bypass_detail,&[(&bypass_detail,2)],&g,0.0),y);
+        });
+    }
+}
+
+#[cfg(test)]
+mod reuse_tests {
+    use super::*;
+    fn geometry()->Geometry {
+        Geometry{system:crate::crosshatch::System::PAL,width:1135,height:313,sample_rate:17734375.0,x0:185,x1:1107}
+    }
+    fn scene(g:&Geometry,seq:usize)->(Vec<u16>,Vec<u16>,FieldMeta){
+        let y=(0..g.samples()).map(|i|(30000.0+3500.0*(i as f64*0.45+seq as f64).cos()+(i*71%300) as f64).round() as u16).collect();
+        let c=(0..g.samples()).map(|i|if seq==1 || (seq==2 && i/g.width<140){32767}else{[42767,32767,22767,32767][(i%g.width)%4]}).collect();
+        let mut m=FieldMeta::default();
+        if seq==2{m.dropouts.field_line.push(210);}
+        (y,c,m)
+    }
+    #[test]
+    fn retired_buffers_match_fresh_fields(){
+        let g=geometry();
+        let mut w=Workspace::default();
+        with_fft_gaussian(true,||{
+            for seq in 0..4 {
+                let (y,c,m)=scene(&g,seq);
+                let a=prepare_with_strength(&y,&c,&m,&g,1.0,1.0,true);
+                let b=prepare_reusing(&mut w,&y,&c,&m,&g,1.0,1.0,true);
+                assert!(a.spatial==b.spatial && a.z==b.z);
+                let (u,v)=(&a.temporal,&b.temporal);
+                assert!(u.lo==v.lo && u.ch==v.ch && u.g==v.g && u.valid==v.valid && u.edge==v.edge && u.es==v.es);
+                w.retired=Some(b);
+            }
         });
     }
 }
