@@ -173,11 +173,26 @@ pub struct Stream(Precision);
 enum Precision { Full(Engine), Single(single_precision::Engine) }
 impl Stream {
     pub fn new(config:Config)->Self {
-        let single=config.settings.preset==Preset::PalExtremeDetail &&
-            std::env::var("TAPE_DECODE_EXTREME_FP32").as_deref()==Ok("1");
-        if config.extreme(){tracing::info!("PAL Extreme precision: {}",if single{"FP32"}else{"FP64"});}
-        if single { Self(Precision::Single(single_precision::Engine::new(config))) }
-        else { Self(Precision::Full(Engine::new(config))) }
+        let fp32=std::env::var("TAPE_DECODE_EXTREME_FP32").ok();
+        let batch=std::env::var("TAPE_DECODE_EXTREME_BATCH").ok();
+        Self::with_overrides(config,fp32.as_deref(),batch.as_deref())
+    }
+    fn with_overrides(config:Config,fp32:Option<&str>,batch:Option<&str>)->Self {
+        let detail=config.settings.preset==Preset::PalExtremeDetail;
+        let single=detail && fp32.unwrap_or("1")=="1";
+        let paired=config.extreme() && batch.map_or(detail,|value|value=="2");
+        if config.extreme(){
+            tracing::info!("PAL Extreme precision: {}, batch {}",if single{"FP32"}else{"FP64"},if paired{2}else{1});
+        }
+        if single {
+            let mut engine=single_precision::Engine::new(config);
+            engine.paired=paired;
+            Self(Precision::Single(engine))
+        }else{
+            let mut engine=Engine::new(config);
+            engine.paired=paired;
+            Self(Precision::Full(engine))
+        }
     }
     pub fn is_empty(&self)->bool {match &self.0{Precision::Full(s)=>s.is_empty(),Precision::Single(s)=>s.is_empty()}}
     pub fn log_timings(&self){match &self.0{Precision::Full(s)=>s.log_timings(),Precision::Single(s)=>s.log_timings()}}

@@ -12,7 +12,7 @@ pub struct Engine {
     workspace:pal::Workspace,config:Config,pending:VecDeque<Entry>,history:VecDeque<History>,timings:Timings}
 impl Engine {
     pub fn new(config:Config)->Self {Self{
-        paired:config.extreme() && std::env::var("TAPE_DECODE_EXTREME_BATCH").as_deref()==Ok("2"),
+        paired:false,
         staged:None,second:pal::Workspace::default(),workspace:pal::Workspace::default(),config,pending:VecDeque::new(),history:VecDeque::new(),timings:Timings::default()}}
     pub fn is_empty(&self)->bool {self.staged.is_none() && self.pending.is_empty()}
     /// Average wall time spent in each restoration stage (not CPU time).

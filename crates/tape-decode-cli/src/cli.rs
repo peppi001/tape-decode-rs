@@ -180,6 +180,7 @@ struct DecodeArgs {
     fir_odd: f64,
 
     /// Crosshatch removal: fast pal/ntsc, full pal-extreme, or edge-protected pal-extreme-detail (requires decoded chroma).
+    /// pal-extreme-detail defaults to FP32 and two fields per batch.
     #[arg(long, value_enum, requires="chroma_out", conflicts_with="export_raw_tbc")]
     crosshatch: Option<CliCrosshatch>,
     /// Optional JSON settings object overriding crosshatch factory values.

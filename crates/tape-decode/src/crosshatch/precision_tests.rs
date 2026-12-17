@@ -97,3 +97,41 @@ fn performance_reference_precision(){
         eprintln!("PAL correction median: FP64 {a:.3} ms, FP32 {b:.3} ms, {:.3}x",a/b);
     });
 }
+
+#[test]
+fn preset_defaults_and_overrides(){
+    use Preset::*;
+    let mode=|preset,fp32,batch|{
+        let mut cfg=config();
+        cfg.settings.preset=preset;
+        match Stream::with_overrides(cfg,fp32,batch).0{
+            Precision::Full(e)=>(false,e.paired),
+            Precision::Single(e)=>(true,e.paired),
+        }
+    };
+    assert_eq!(mode(PalExtremeDetail,None,None),(true,true));
+    assert_eq!(mode(PalExtremeDetail,Some("1"),Some("2")),(true,true));
+    assert_eq!(mode(PalExtremeDetail,Some("0"),None),(false,true));
+    assert_eq!(mode(PalExtremeDetail,None,Some("1")),(true,false));
+    assert_eq!(mode(PalExtremeDetail,Some("0"),Some("1")),(false,false));
+    assert_eq!(mode(PalExtreme,Some("1"),Some("2")),(false,true));
+    for preset in [PalExtreme,PalDefault,NtscDefault,Off]{
+        assert_eq!(mode(preset,None,None),(false,false));
+    }
+}
+
+#[test]
+fn default_detail_matches_explicit_fp32_pair(){
+    let decode=|mut stream:Stream|{
+        let mut output=Vec::new();
+        for seq in 1..=7 {
+            if let Some(f)=stream.push(scene(seq)).unwrap(){output.push(f.luma().to_vec());}
+        }
+        while let Some(f)=stream.pop(){output.push(f.luma().to_vec());}
+        assert_eq!(output.len(),7);
+        output
+    };
+    let default=decode(Stream::with_overrides(config(),None,None));
+    let explicit=decode(Stream::with_overrides(config(),Some("1"),Some("2")));
+    assert!(default==explicit);
+}

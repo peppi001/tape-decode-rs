@@ -1,4 +1,4 @@
-//! Opt-in PAL Extreme Detail path with f32 spectra and field history.
+//! PAL Extreme Detail path with f32 spectra and field history.
 use super::{valid_row,FieldMeta,Geometry};
 use super::dsp32::*;
 use super::detail::protect_spatial_edges32 as protect_spatial_edges;

@@ -137,6 +137,12 @@ protecting resolved luma edges from the spatial subtraction. It restores only
 the vertically coherent part of the spatial correction near detected luma
 edges, before final quantization. It is not a sharpening or denoising pass.
 
+By default, `pal-extreme-detail` uses FP32 and prepares two fields at a time.
+No environment variables are required. For comparisons, set
+`TAPE_DECODE_EXTREME_FP32=0` for FP64 or `TAPE_DECODE_EXTREME_BATCH=1` for
+one field at a time. Unset both variables to restore the preset defaults.
+The original `pal-extreme` still defaults to FP64 and one field at a time.
+
 To compare both presets, keep every other decode option the same and replace
 `--crosshatch pal-extreme` with `--crosshatch pal-extreme-detail`.
 
