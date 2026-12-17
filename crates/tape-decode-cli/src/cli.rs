@@ -123,7 +123,7 @@ enum Command {
 }
 
 #[derive(Clone,Copy,Debug,ValueEnum)]
-enum CliCrosshatch { Pal, PalExtreme, PalExtremeDetail, Ntsc }
+enum CliCrosshatch { Pal, PalExtreme, Ntsc }
 
 #[derive(Clone,Copy,Debug,ValueEnum)]
 enum CliDeringing { Default, TextShadow, TwoSidedText }
@@ -179,8 +179,8 @@ struct DecodeArgs {
     #[arg(long, requires="luma_fir_eq", default_value_t=10.0, allow_negative_numbers=true)]
     fir_odd: f64,
 
-    /// Crosshatch removal: fast pal/ntsc, full pal-extreme, or edge-protected pal-extreme-detail (requires decoded chroma).
-    /// pal-extreme-detail defaults to FP32 and two fields per batch.
+    /// Crosshatch removal: fast pal/ntsc or edge-protected pal-extreme (requires decoded chroma).
+    /// pal-extreme defaults to FP32 and two fields per batch.
     #[arg(long, value_enum, requires="chroma_out", conflicts_with="export_raw_tbc")]
     crosshatch: Option<CliCrosshatch>,
     /// Optional JSON settings object overriding crosshatch factory values.
@@ -440,7 +440,6 @@ fn restoration_settings(cli:&DecodeArgs)->Result<(crosshatch::Settings,ChromaSet
     cross.preset=match cli.crosshatch {
         None=>crosshatch::Preset::Off,Some(CliCrosshatch::Pal)=>crosshatch::Preset::PalDefault,
         Some(CliCrosshatch::PalExtreme)=>crosshatch::Preset::PalExtreme,
-        Some(CliCrosshatch::PalExtremeDetail)=>crosshatch::Preset::PalExtremeDetail,
         Some(CliCrosshatch::Ntsc)=>crosshatch::Preset::NtscDefault,
     };
     let chroma=ChromaSettings{enabled:cli.chroma_alignment,horizontal_shift:cli.chroma_shift,
@@ -1240,13 +1239,12 @@ mod restoration_cli_tests {
         assert_eq!(restoration_settings(&a).unwrap().0.preset,crosshatch::Preset::NtscDefault);
     }
     #[test]
-    fn extreme_detail_is_a_separate_opt_in_preset() {
-        let a=parse(&["--crosshatch","pal-extreme-detail"]).unwrap();
-        let (c,_,_)=restoration_settings(&a).unwrap();
-        assert_eq!(c.preset,crosshatch::Preset::PalExtremeDetail);
-        assert_eq!((c.mix,c.notch,c.spatial,c.temporal),(1.0,1.0,1.0,1.0));
+    fn extreme_is_the_only_full_pal_preset() {
         let a=parse(&["--crosshatch","pal-extreme"]).unwrap();
-        assert_eq!(restoration_settings(&a).unwrap().0.preset,crosshatch::Preset::PalExtreme);
+        let (c,_,_)=restoration_settings(&a).unwrap();
+        assert_eq!(c.preset,crosshatch::Preset::PalExtreme);
+        assert_eq!((c.mix,c.notch,c.spatial,c.temporal),(1.0,1.0,1.0,1.0));
+        assert!(parse(&["--crosshatch","pal-extreme-detail"]).is_err());
     }
     #[test]
     fn reject_invalid_options() {

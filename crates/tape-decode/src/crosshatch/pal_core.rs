@@ -285,12 +285,12 @@ pub(super) struct Workspace {
     unit:Vec<C>,envelope:Vec<C>,crop:Vec<Real>,pub(super) retired:Option<Prepared>,
 }
 pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry)->Prepared{
-    prepare_with_strength(y,c,m,g,1.0,1.0,false)
+    prepare_with_strength(y,c,m,g,1.0,1.0)
 }
-pub(super) fn prepare_with_strength(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,notch_strength:Real,spatial_strength:Real,protect_edges:bool)->Prepared{
-    prepare_reusing(&mut Workspace::default(),y,c,m,g,notch_strength,spatial_strength,protect_edges)
+pub(super) fn prepare_with_strength(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,notch_strength:Real,spatial_strength:Real)->Prepared{
+    prepare_reusing(&mut Workspace::default(),y,c,m,g,notch_strength,spatial_strength)
 }
-pub(super) fn prepare_reusing(work:&mut Workspace,y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,notch_strength:Real,spatial_strength:Real,protect_edges:bool)->Prepared{
+pub(super) fn prepare_reusing(work:&mut Workspace,y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry,notch_strength:Real,spatial_strength:Real)->Prepared{
     use std::mem::take;
     let (mut z,spare,old)=work.retired.take().map(|p|(p.z,p.spatial,p.temporal)).unwrap_or_default();
     let s=g.shape();
@@ -321,7 +321,7 @@ pub(super) fn prepare_reusing(work:&mut Workspace,y:&[u16],c:&[u16],m:&FieldMeta
     let mut spatial=unified_spatial(spare,&mut work.gate,base,&ch,&unit,m,g);
     let spatial_seconds=began.elapsed().as_secs_f64();
     let began=Instant::now();
-    if protect_edges && spatial_strength!=0.0 {
+    if spatial_strength!=0.0 {
         let source:&[Real]=if std::mem::size_of::<Real>()==4 {&work.gate}else{base};
         protect_spatial_edges(source,&mut spatial,m,g);
     }

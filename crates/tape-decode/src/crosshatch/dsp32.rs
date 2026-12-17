@@ -1,4 +1,4 @@
-//! Single precision buffers, FFT plans and convolution for PAL Extreme Detail.
+//! Single precision buffers, FFT plans and convolution for PAL Extreme.
 use super::dsp::{pal_notch_mask};
 use super::detail::convolve;
 use num_complex::Complex32 as C;

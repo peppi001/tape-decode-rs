@@ -3,7 +3,7 @@ use super::*;
 
 fn config()->Config{
     Config{
-        settings:Settings{preset:Preset::PalExtremeDetail,..Default::default()},
+        settings:Settings{preset:Preset::PalExtreme,..Default::default()},
         geometry:Geometry{system:System::PAL,width:1135,height:313,sample_rate:17734375.0,x0:185,x1:1107},
         spf:800001,chroma:ChromaSettings::default(),deringing:DeringingSettings::default(),fast:None,
     }
@@ -109,19 +109,18 @@ fn preset_defaults_and_overrides(){
             Precision::Single(e)=>(true,e.paired),
         }
     };
-    assert_eq!(mode(PalExtremeDetail,None,None),(true,true));
-    assert_eq!(mode(PalExtremeDetail,Some("1"),Some("2")),(true,true));
-    assert_eq!(mode(PalExtremeDetail,Some("0"),None),(false,true));
-    assert_eq!(mode(PalExtremeDetail,None,Some("1")),(true,false));
-    assert_eq!(mode(PalExtremeDetail,Some("0"),Some("1")),(false,false));
-    assert_eq!(mode(PalExtreme,Some("1"),Some("2")),(false,true));
-    for preset in [PalExtreme,PalDefault,NtscDefault,Off]{
+    assert_eq!(mode(PalExtreme,None,None),(true,true));
+    assert_eq!(mode(PalExtreme,Some("1"),Some("2")),(true,true));
+    assert_eq!(mode(PalExtreme,Some("0"),None),(false,true));
+    assert_eq!(mode(PalExtreme,None,Some("1")),(true,false));
+    assert_eq!(mode(PalExtreme,Some("0"),Some("1")),(false,false));
+    for preset in [PalDefault,NtscDefault,Off]{
         assert_eq!(mode(preset,None,None),(false,false));
     }
 }
 
 #[test]
-fn default_detail_matches_explicit_fp32_pair(){
+fn default_extreme_matches_explicit_fp32_pair(){
     let decode=|mut stream:Stream|{
         let mut output=Vec::new();
         for seq in 1..=7 {

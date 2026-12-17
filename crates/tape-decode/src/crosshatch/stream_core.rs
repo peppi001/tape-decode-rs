@@ -65,10 +65,9 @@ impl Engine {
                     Prepared::Single(out)
                 } else {Prepared::Bypass}
             },
-            Preset::PalExtreme|Preset::PalExtremeDetail=>{
+            Preset::PalExtreme=>{
                 let c=field.chroma().context("Crosshatch Remover received no chroma")?;
-                let protect_edges=s.preset==Preset::PalExtremeDetail;
-                dsp::with_fft_gaussian(true,||Prepared::Extreme(pal::prepare_reusing(&mut self.workspace,y,c,&meta,g,s.notch as Sample,s.spatial as Sample,protect_edges)))
+                dsp::with_fft_gaussian(true,||Prepared::Extreme(pal::prepare_reusing(&mut self.workspace,y,c,&meta,g,s.notch as Sample,s.spatial as Sample)))
             },
         };
         self.timings.prepare+=began.elapsed();
@@ -77,7 +76,7 @@ impl Engine {
     }
     fn prepare_one(work:&mut pal::Workspace,(field,meta):(Field,FieldMeta),g:&Geometry,s:&Settings)->Entry {
         let c=field.chroma().expect("chroma validated by push");
-        let p=dsp::with_fft_gaussian(true,||pal::prepare_reusing(work,field.luma(),c,&meta,g,s.notch as Sample,s.spatial as Sample,s.preset==Preset::PalExtremeDetail));
+        let p=dsp::with_fft_gaussian(true,||pal::prepare_reusing(work,field.luma(),c,&meta,g,s.notch as Sample,s.spatial as Sample));
         Entry{field,meta,prepared:Prepared::Extreme(p),past_similarity:[None,None]}
     }
     fn enqueue(&mut self,entry:Entry){

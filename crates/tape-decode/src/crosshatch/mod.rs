@@ -79,7 +79,7 @@ fn gate(g:&Geometry,m:&FieldMeta,i:usize)->f64{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Deserialize,Serialize)]
 #[serde(rename_all="snake_case")]
-pub enum Preset {Off,PalDefault,PalExtreme,PalExtremeDetail,NtscDefault}
+pub enum Preset {Off,PalDefault,PalExtreme,NtscDefault}
 #[derive(Clone,Debug,Deserialize,Serialize)]
 #[serde(default,deny_unknown_fields)]
 pub struct Settings {
@@ -115,7 +115,7 @@ impl Config {
         let sys=&request.decode_profile.sys_params;
         let system=match sys.color_system {ColorSystem::Pal=>System::PAL,ColorSystem::Ntsc=>System::NTSC,_=>anyhow::bail!("Post-TBC restoration requires PAL or NTSC")};
         ensure!(!(cross_active||chroma.active())||(spec.decodes_chroma()&&!request.skip_chroma),"Crosshatch and Chroma Alignment need decoded chroma");
-        ensure!(!cross_active||matches!((system,settings.preset),(System::PAL,Preset::PalDefault|Preset::PalExtreme|Preset::PalExtremeDetail)|(System::NTSC,Preset::NtscDefault)),
+        ensure!(!cross_active||matches!((system,settings.preset),(System::PAL,Preset::PalDefault|Preset::PalExtreme)|(System::NTSC,Preset::NtscDefault)),
             "Crosshatch preset does not match the capture standard");
         let rate=sys.outlinelen as f64*1e6/sys.line_period;
         let x=|us:f64|->Result<usize>{Ok(usize::try_from((us*rate/1e6-1.4).round_ties_even() as i64)?)};
@@ -125,7 +125,7 @@ impl Config {
             ensure!(settings.pal==PalSettings::default(),
                 "The old FFT pal.bands settings are not supported by fast crosshatch; use fast.bands");
             ensure!(settings.notch==1.0&&settings.spatial==1.0&&settings.temporal==1.0,
-                "Notch, spatial and temporal strengths apply only to pal-extreme and pal-extreme-detail");
+                "Notch, spatial and temporal strengths apply only to pal-extreme");
             let carrier=request.decode_profile.decoder_params.color_under_carrier;
             ensure!((600_000.0..=660_000.0).contains(&carrier),"Fast crosshatch requires a VHS-like color-under carrier");
             let pal=system==System::PAL;
@@ -155,7 +155,7 @@ impl Config {
         };
         Ok(Some(Self{settings,geometry,spf:spec.samples_per_field(),chroma,deringing,fast}))
     }
-    fn extreme(&self)->bool { matches!(self.settings.preset,Preset::PalExtreme|Preset::PalExtremeDetail) }
+    fn extreme(&self)->bool { matches!(self.settings.preset,Preset::PalExtreme) }
 }
 mod dsp32;
 mod pal32;
@@ -178,9 +178,8 @@ impl Stream {
         Self::with_overrides(config,fp32.as_deref(),batch.as_deref())
     }
     fn with_overrides(config:Config,fp32:Option<&str>,batch:Option<&str>)->Self {
-        let detail=config.settings.preset==Preset::PalExtremeDetail;
-        let single=detail && fp32.unwrap_or("1")=="1";
-        let paired=config.extreme() && batch.map_or(detail,|value|value=="2");
+        let single=config.extreme() && fp32.unwrap_or("1")=="1";
+        let paired=config.extreme() && batch.unwrap_or("2")=="2";
         if config.extreme(){
             tracing::info!("PAL Extreme precision: {}, batch {}",if single{"FP32"}else{"FP64"},if paired{2}else{1});
         }
@@ -241,7 +240,7 @@ mod tests {
     #[test]
     fn paired_extreme_keeps_order_and_flushes_odd_tail(){
         let g=Geometry{system:System::PAL,width:1135,height:313,sample_rate:17734375.0,x0:185,x1:1107};
-        let cfg=Config{settings:Settings{preset:Preset::PalExtremeDetail,..Default::default()},geometry:g.clone(),spf:800001,
+        let cfg=Config{settings:Settings{preset:Preset::PalExtreme,..Default::default()},geometry:g.clone(),spf:800001,
             chroma:ChromaSettings::default(),deringing:DeringingSettings::default(),fast:None};
         let run=|paired:bool|{
             let mut stream=Engine::new(cfg.clone());
@@ -265,10 +264,11 @@ mod tests {
     #[test]
     fn extreme_short_stream_flushes_every_field_in_order() {
         let g=Geometry{system:System::PAL,width:1135,height:313,sample_rate:17734375.0,x0:185,x1:1107};
-        for preset in [Preset::PalExtreme,Preset::PalExtremeDetail] {
-            let cfg=Config{settings:Settings{preset,..Default::default()},geometry:g.clone(),spf:800001,
+        for paired in [false,true] {
+            let cfg=Config{settings:Settings{preset:Preset::PalExtreme,..Default::default()},geometry:g.clone(),spf:800001,
                 chroma:ChromaSettings::default(),deringing:DeringingSettings::default(),fast:None};
             let mut s=Engine::new(cfg);
+            s.paired=paired;
             assert!(s.push(test_field(&g,1)).unwrap().is_none());
             let out=s.pop().unwrap();
             assert_eq!(out.inner.info.seq_no,1);
@@ -279,13 +279,13 @@ mod tests {
     #[test]
     fn extreme_stream_reuses_matching_pairs_without_changing_samples() {
         let g=Geometry{system:System::PAL,width:1135,height:313,sample_rate:17734375.0,x0:185,x1:1107};
-        let cfg=Config{settings:Settings{preset:Preset::PalExtremeDetail,..Default::default()},geometry:g.clone(),spf:800001,
+        let cfg=Config{settings:Settings{preset:Preset::PalExtreme,..Default::default()},geometry:g.clone(),spf:800001,
             chroma:ChromaSettings::default(),deringing:DeringingSettings::default(),fast:None};
         let mut stream=Engine::new(cfg);
         let c:Vec<u16>=(0..g.samples()).map(|i|[42767,32767,22767,32767][(i%g.width)%4]).collect();
         let prepared:Vec<_>=(0..2).map(|phase|{
             let y:Vec<u16>=(0..g.samples()).map(|i|(30000.0+3500.0*(i as f64*0.45+phase as f64).cos()+(i*71%300) as f64).round() as u16).collect();
-            dsp::with_fft_gaussian(true,||pal::prepare_with_strength(&y,&c,&FieldMeta::default(),&g,1.0,1.0,true))
+            dsp::with_fft_gaussian(true,||pal::prepare_with_strength(&y,&c,&FieldMeta::default(),&g,1.0,1.0))
         }).collect();
         for seq in 1..=6 {
             stream.pending.push_back(Entry{field:test_field(&g,seq),

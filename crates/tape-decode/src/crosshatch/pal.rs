@@ -68,13 +68,8 @@ mod tests{
             assert_eq!(a,b);
             for i in 0..s.len(){if crate::crosshatch::gate(&g,&m,i)==0.0{assert_eq!(a[i],y[i]);}}
             assert!(a.iter().zip(&y).any(|(a,b)|a!=b));
-            let bypass=prepare_with_strength(&y,&c,&m,&g,0.0,0.0,false);
+            let bypass=prepare_with_strength(&y,&c,&m,&g,0.0,0.0);
             assert_eq!(finish_with_strength(&bypass,&[(&bypass,2)],&g,0.0),y);
-            let detail=prepare_with_strength(&y,&c,&m,&g,1.0,1.0,true);
-            let corrected=finish(&detail,&[(&detail,2)],&g);
-            for i in 0..s.len(){if crate::crosshatch::gate(&g,&m,i)==0.0{assert_eq!(corrected[i],y[i]);}}
-            let bypass_detail=prepare_with_strength(&y,&c,&m,&g,0.0,0.0,true);
-            assert_eq!(finish_with_strength(&bypass_detail,&[(&bypass_detail,2)],&g,0.0),y);
         });
     }
 }
@@ -99,8 +94,8 @@ mod reuse_tests {
         with_fft_gaussian(true,||{
             for seq in 0..4 {
                 let (y,c,m)=scene(&g,seq);
-                let a=prepare_with_strength(&y,&c,&m,&g,1.0,1.0,true);
-                let b=prepare_reusing(&mut w,&y,&c,&m,&g,1.0,1.0,true);
+                let a=prepare_with_strength(&y,&c,&m,&g,1.0,1.0);
+                let b=prepare_reusing(&mut w,&y,&c,&m,&g,1.0,1.0);
                 assert!(a.spatial==b.spatial && a.z==b.z);
                 let (u,v)=(&a.temporal,&b.temporal);
                 assert!(u.lo==v.lo && u.ch==v.ch && u.g==v.g && u.valid==v.valid && u.edge==v.edge && u.es==v.es);
