@@ -96,7 +96,7 @@ impl DecodeWriter {
                 join_pipeline(join)?;
                 sent.context("restoration output pipeline closed before EOF")?;
                 if self.queued_fields>0{
-                    tracing::info!("Restoration queue wait: {:.3} s ({:.3} ms/field over {} fields)",
+                    tracing::debug!("Restoration queue wait: {:.3} s ({:.3} ms/field over {} fields)",
                         self.queue_wait.as_secs_f64(),self.queue_wait.as_secs_f64()*1000.0/self.queued_fields as f64,self.queued_fields);
                 }
                 Ok(())

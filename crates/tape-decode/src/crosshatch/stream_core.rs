@@ -20,10 +20,10 @@ impl Engine {
         let t=&self.timings;
         if t.fields==0{return;}
         let ms=|d:Duration|d.as_secs_f64()*1000.0/t.fields as f64;
-        tracing::info!("Restoration timing ({} fields, ms/field): crosshatch prepare {:.3}, temporal/merge {:.3}, deringing {:.3}, chroma alignment {:.3}",t.fields,t.prepare.as_secs_f64()*1000.0/t.prepared_count.max(t.fields) as f64,ms(t.finish),ms(t.deringing),ms(t.chroma));
+        tracing::debug!("Restoration timing ({} fields, ms/field): crosshatch prepare {:.3}, temporal/merge {:.3}, deringing {:.3}, chroma alignment {:.3}",t.fields,t.prepare.as_secs_f64()*1000.0/t.prepared_count.max(t.fields) as f64,ms(t.finish),ms(t.deringing),ms(t.chroma));
         if t.prepared_count>0 {
             let [notch,analysis,spatial,detail,temporal]=t.stages.map(|s|1000.0*s/t.prepared_count as f64);
-            tracing::info!("Extreme prepare ({} fields, ms/field): analysis {:.3}, notch {:.3}, spatial {:.3}, detail/mix {:.3}, temporal prep {:.3}, batch {}, FP{}",t.prepared_count,analysis,notch,spatial,detail,temporal,if self.paired{2}else{1},std::mem::size_of::<Sample>()*8);
+            tracing::debug!("Extreme prepare ({} fields, ms/field): analysis {:.3}, notch {:.3}, spatial {:.3}, detail/mix {:.3}, temporal prep {:.3}, batch {}, FP{}",t.prepared_count,analysis,notch,spatial,detail,temporal,if self.paired{2}else{1},std::mem::size_of::<Sample>()*8);
         }
     }
     pub fn push(&mut self,field:Field)->Result<Option<Field>> {

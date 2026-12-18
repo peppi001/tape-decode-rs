@@ -175,8 +175,9 @@ pipeline with a private Rayon pool. The RF decoder's stitcher is not blocked
 by each individual restoration operation. The default pool size is the number
 of available logical CPUs minus the RF decoder thread count (at least one,
 at most eight). Override using `--restoration-threads N` (0 = automatic).
-For tuning, use the same capture, profile, flags, and RF thread count. Logs
-report per-stage wall time in ms/field and aggregate output queue wait. The
+For tuning, use the same capture, profile, flags, and RF thread count. Normal
+progress logs report decoded fields and FPS every 500 fields. Use `--debug`
+to show per-stage wall time in ms/field and aggregate output queue wait. The
 chroma shift-only preset uses cached horizontal interpolation coordinates,
 with unchanged rounding, fades, boundaries and sample arithmetic. The
 restoration-disabled path remains synchronous, as before.
