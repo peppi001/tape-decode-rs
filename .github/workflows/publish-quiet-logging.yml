@@ -1,0 +1,87 @@
+name: Publish quiet logging release
+
+on:
+  push:
+    branches:
+      - release/quiet-logging-2026-12-18
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: peppi001/tape-decode-rs
+      TARGET_SHA: 81ef9b29c2e5956f2fb29cc27e03f30b32bc64f3
+      RELEASE_TAG: fork-2026.12.18
+    steps:
+      - name: Verify tested commit and successful builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/branches/master" --jq .commit.sha)" = "$TARGET_SHA"
+          for run_id in 50363017432 50363017645; do
+            test "$(gh api "repos/$GH_REPO/actions/runs/$run_id" --jq .head_sha)" = "$TARGET_SHA"
+            for attempt in {1..60}; do
+              status="$(gh api "repos/$GH_REPO/actions/runs/$run_id" --jq .status)"
+              if [ "$status" = completed ]; then
+                break
+              fi
+              sleep 30
+            done
+            test "$(gh api "repos/$GH_REPO/actions/runs/$run_id" --jq .conclusion)" = success
+          done
+      - name: Download validated build artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p assets
+          gh run download 50363017432 --name windows --dir assets
+          gh run download 50363017432 --name windows-aarch64 --dir assets
+          gh run download 50363017432 --name linux --dir assets
+          gh run download 50363017432 --name linux-aarch64 --dir assets
+          gh run download 50363017645 --name debian12 --dir assets
+          for file in windows.7z windows-aarch64.7z linux.tar.xz linux-aarch64.tar.xz debian12.tar.xz; do
+            test -s "assets/$file"
+          done
+          cd assets
+          sha256sum windows.7z windows-aarch64.7z linux.tar.xz linux-aarch64.tar.xz debian12.tar.xz > SHA256SUMS.txt
+      - name: Publish release from validated artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Release tag already exists; refusing to overwrite it."
+            exit 1
+          fi
+          cat > release-notes.md <<'EOF'
+          ## Quiet restoration logging
+
+          - Keep the regular decoded-field count and FPS progress message at INFO level.
+          - Move restoration timing, Extreme preparation timing, and restoration queue wait diagnostics to DEBUG level.
+          - Use `--debug` to enable detailed timing diagnostics when needed.
+          - Leave all decoding, restoration presets, precision, and batching behavior unchanged.
+
+          ## Validation
+
+          Workspace regression tests and Windows, Oracle Linux 8, and Debian 12 builds passed.
+
+          ## Downloads
+
+          - `windows.7z`: Windows x86-64, CPU levels v1-v4 and Alder Lake
+          - `windows-aarch64.7z`: Windows ARM64
+          - `linux.tar.xz`: Linux x86-64
+          - `linux-aarch64.tar.xz`: Linux ARM64
+          - `debian12.tar.xz`: Debian 12 x86-64
+          - `SHA256SUMS.txt`: archive checksums
+
+          These archives are the original successful build artifacts, not rebuilt binaries.
+
+          Source commit: `81ef9b29c2e5956f2fb29cc27e03f30b32bc64f3`.
+
+          Build results: [Windows/Linux and tests](https://github.com/peppi001/tape-decode-rs/actions/runs/50363017432), [Debian 12](https://github.com/peppi001/tape-decode-rs/actions/runs/50363017645).
+          EOF
+          gh release create "$RELEASE_TAG" assets/* --target "$TARGET_SHA" --title "Quiet restoration logging (2026-12-18)" --notes-file release-notes.md
