@@ -131,11 +131,14 @@ and its second harmonic, half-widths 140/150 kHz, line phases 0.25/0.5,
 strengths 0.85/0.90. Both use line radius 8, chroma threshold 300, ramp 1500,
 and maximum correction 2500 ADC codes.
 
-`--crosshatch pal-extreme` combines notch, spatial and temporal suppression
-with luma edge protection. It restores the vertically coherent part of the
-spatial correction near detected edges before final quantization.
+`--crosshatch pal-extreme` follows the V5 reference sequence. It rounds
+the notch, fixed-band and adaptive results to unsigned 16-bit samples before
+the next stage. Only the adaptive and temporal stages mask dropout rows.
+For comparisons use the same unfiltered luma and chroma with matching metadata,
+and disable any extra deringing or chroma alignment.
 
-By default, `pal-extreme` uses FP32 and prepares two fields at a time.
+By default, `pal-extreme` uses FP32 for the notch, fixed bands and temporal
+processing, FP64 for the adaptive pass, and prepares two fields at a time.
 No environment variables are required. For comparisons, set
 `TAPE_DECODE_EXTREME_FP32=0` for FP64 or `TAPE_DECODE_EXTREME_BATCH=1` for
 one field at a time. Unset both variables to restore the preset defaults.

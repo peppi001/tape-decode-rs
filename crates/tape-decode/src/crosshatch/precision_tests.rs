@@ -55,7 +55,7 @@ fn compare(a:&[Vec<u16>],b:&[Vec<u16>]){
         let mut z=[[num_complex::Complex64::default();2];2];
         for i in 0..u.len(){
             let (x,y)=(i%1135,i/1135);
-            if !(186..1107).contains(&x)||!(23..310).contains(&y){assert_eq!(u[i],v[i]);continue}
+            if !(185..1107).contains(&x)||!(22..310).contains(&y){assert_eq!(u[i],v[i]);continue}
             let d=u[i].abs_diff(v[i]);peak=peak.max(d);
             changes+=usize::from(d!=0);sum+=(d as f64).powi(2);count+=1;
             let phase=std::f64::consts::TAU*(x as f64*1.254/17.734375+y as f64*0.25);
@@ -133,4 +133,27 @@ fn default_extreme_matches_explicit_fp32_pair(){
     let default=decode(Stream::with_overrides(config(),None,None));
     let explicit=decode(Stream::with_overrides(config(),Some("1"),Some("2")));
     assert!(default==explicit);
+}
+
+// CPU reference from vhs_colour_fix_v5_cuda_fusion_async_native.py, mode v5.
+// Four line phases across a bright vertical stroke and its left shoulder.
+#[test]
+fn v5_reference_stroke(){
+    let g=config().geometry;
+    let mut field=super::tests::test_field(&g,1);
+    field.corrected_luma=Some((0..g.samples()).map(|i|{
+        let (r,x)=(i/g.width,i%g.width);
+        let edge=if (945..951).contains(&x){18000}else{0};
+        let signal=[5000,0,-5000,0][r%4]*[1,1,1,1,0,0,0,-1,-1,-1,-1,0,0,0][x%14];
+        (25000+edge+((x*331+47*r)%1400) as i32+signal) as u16
+    }).collect());
+    field.corrected_chroma=Some((0..g.samples()).map(|i|[47267,32767,18267,32767][(i%g.width)%4]).collect());
+    let (_,frames)=run(true,true,vec![field]);
+    let expected:[u16;208]=
+[26222, 23527, 25312, 27536, 24173, 26613, 26973, 25757, 28105, 26942, 24713, 26507, 22972, 23530, 26075, 23812, 26575, 28668, 27172, 28819, 28243, 25788, 30345, 29071, 25205, 41403, 37644, 37273, 39327, 36047, 40312, 27805, 27762, 29842, 27552, 25913, 30106, 29291, 25585, 27225, 24886, 24829, 25020, 22255, 24843, 28109, 25119, 27205, 27107, 25516, 27347, 25802, 25601, 25875, 26022, 26151, 24983, 25417, 26078, 26762, 25748, 25627, 25135, 24664, 23198, 23880, 25152, 26769, 27021, 28304, 28927, 29013, 29055, 27966, 28218, 27659, 25877, 39885, 37495, 36280, 36760, 37501, 40728, 26034, 28452, 28264, 28712, 28998, 29284, 29382, 27768, 27240, 26309, 25071, 22857, 23445, 25081, 26124, 24234, 23444, 24462, 27334, 28160, 27722, 23740, 26815, 25472, 24529, 26911, 25861, 26218, 28557, 25105, 26979, 27787, 23761, 23744, 24397, 23473, 27097, 25449, 25861, 30094, 28120, 27480, 28552, 27361, 29207, 28369, 38639, 38318, 37976, 36591, 39167, 40388, 24891, 30767, 27943, 26950, 28746, 27172, 28126, 28893, 24619, 25705, 25621, 22278, 25254, 24784, 25063, 27977, 26560, 26408, 28298, 24317, 25883, 25898, 26498, 27247, 25629, 25367, 26633, 28909, 29683, 26380, 23622, 22579, 23570, 23437, 23882, 24220, 25497, 26198, 27970, 28720, 28934, 28088, 29097, 29741, 29073, 26908, 40602, 38107, 36859, 37137, 37428, 40160, 25221, 27643, 27405, 27616, 27835, 28650, 28245, 28536, 27802, 26597, 25730, 24145, 24562, 25215, 25915, 25272, 25979, 26433, 26546, 25059, 25025]
+    ;
+    for (i,&sample) in expected.iter().enumerate(){
+        let actual=frames[0][(50+i/52)*g.width+920+i%52];
+        assert!(actual.abs_diff(sample)<=4,"sample {i}: got {actual}, reference {sample}");
+    }
 }

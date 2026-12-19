@@ -1,11 +1,48 @@
 // Imported from peppi001/vhs-crosshatch-fix at 15ea03dcc769e2f9463f65cf06be6167ee2e29da.
-//! PAL unified crosshatch correction with one final quantization.
+//! PAL V5 spatial and temporal crosshatch correction.
 use super::{valid_row,FieldMeta,Geometry};
 use crate::crosshatch::dsp::*;
 use num_complex::Complex64 as C;
-use super::detail::protect_spatial_edges;
+
 type Real=f64;
 include!("pal_core.rs");
+// V4 always runs in double precision, including both SOS passes.
+// Phase is measured on the original Y, but prediction uses rounded V3.
+pub(super) fn adaptive_pass(y:&[u16],c:&[u16],v:&mut [u16],m:&FieldMeta,g:&Geometry){
+    let s=g.shape();
+    let ch=analysis_blur_packed(Vec::new(),&mut Vec::new(),&chroma_magnitude_rows(Vec::new(),c,s),s,1.2,5.0);
+    let needed=phase_rows(&ch,m,g,3500.0);
+    if !needed.iter().any(|&v|v){return}
+    let e=masked_envelope(Vec::new(),y,s,1.254/FS,9.0,&needed);
+    let (a,unit)=phase_and_unit(Vec::new(),Vec::new(),&e,s);
+    let amp=analysis_blur_packed(Vec::new(),&mut Vec::new(),&a,s,1.4,6.0);
+    let gate=weights_rows(Vec::new(),&ch,&amp,m,g,3500.0,8500.0,850.0,2300.0);
+    let bands=[(1,10.0,0.45),(2,9.0,0.95),(3,7.0,0.90)];
+    let ac=bands.map(|(h,_,_)|carrier(s.w,h as f64*1.254/FS));
+    let filters=bands.map(|(_,sigma,_)|ComplexRowFilter::new_fft(s.w,sigma,R));
+    v.par_chunks_mut(s.w).enumerate().for_each_init(||{
+        let scratch:[ComplexRowScratch;3]=std::array::from_fn(|i|filters[i].scratch());
+        (vec![C::default();s.w],vec![C::default();s.w],vec![C::default();s.w],
+         vec![0.0;s.w],vec![0.0;s.w],Vec::with_capacity(s.w+42),scratch)
+    },|(input,env,refs,pred,total,buf,scratch),(r,row)|{
+        let start=r*s.w;
+        let pg=&gate[start..start+s.w];
+        if pg.iter().all(|&v|v==0.0){return}
+        total.fill(0.0);
+        for (h,&(order,_,k)) in bands.iter().enumerate(){
+            for x in 0..s.w{
+                refs[x]=ac[h][x].conj()*unit[start+x].powu(order);
+                input[x]=refs[x].conj()*row[x] as f64;
+            }
+            filters[h].apply(input,env,&mut scratch[h]);
+            for x in 0..s.w{pred[x]=(env[x]*refs[x]).re*2.0;}
+            sos_row(pred,h,buf);
+            for x in g.x0..g.x1{total[x]+=k*pg[x]*buf[21+x];}
+        }
+        for x in g.x0..g.x1{row[x]=u16_round(row[x] as f64-total[x]);}
+    });
+}
+
 /// Independent, chroma-gated notches in ascending harmonic order.
 /// Keep intermediate luma in f64; quantize once after all enabled bands.
 /// The factory single-notch path retains the exact original arithmetic.
@@ -66,7 +103,12 @@ mod tests{
             let a=finish(&p,&[(&p,2)],&g);
             let b=finish_cached(&p,&[(&p,2,&sim)],&g);
             assert_eq!(a,b);
-            for i in 0..s.len(){if crate::crosshatch::gate(&g,&m,i)==0.0{assert_eq!(a[i],y[i]);}}
+            // V3 starts at line 22 and includes x0. Only V4/V5 mask dropouts.
+            for i in 0..s.len(){
+                if !(22..310).contains(&(i/s.w)) || !(g.x0..g.x1).contains(&(i%s.w)){
+                    assert_eq!(a[i],y[i]);
+                }
+            }
             assert!(a.iter().zip(&y).any(|(a,b)|a!=b));
             let bypass=prepare_with_strength(&y,&c,&m,&g,0.0,0.0);
             assert_eq!(finish_with_strength(&bypass,&[(&bypass,2)],&g,0.0),y);
