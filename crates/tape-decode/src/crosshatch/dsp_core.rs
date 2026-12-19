@@ -326,6 +326,17 @@ impl ComplexRowFilter {
         }
     }
 }
+// V3 vertical Gaussian, sigma 1.0. Preserve gaussian() tap order.
+pub(super) fn vertical_nearest_one(a:&[C],s:Shape,dst:Vec<C>)->Vec<C>{
+    static WEIGHTS:std::sync::OnceLock<Vec<Real>>=std::sync::OnceLock::new();
+    let weights=WEIGHTS.get_or_init(||{
+        let mut w:Vec<Real>=(-4..=4).map(|j|(-0.5*(j as Real).powi(2)).exp()).collect();
+        let sum:Real=w.iter().sum();
+        for v in &mut w{*v/=sum;}
+        w
+    });
+    fir_into(a,s,Boundary::Nearest,true,weights,dst)
+}
 pub fn gaussian<T:GaussianSample>(a:&[T],s:Shape,sigma:Real,vertical:bool,b:Boundary)->Vec<T>{
     assert_eq!(a.len(),s.len());
     if sigma<=0.0 || s.len()==0 {return a.to_vec()}

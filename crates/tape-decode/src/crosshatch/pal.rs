@@ -8,38 +8,83 @@ type Real=f64;
 include!("pal_core.rs");
 // V4 always runs in double precision, including both SOS passes.
 // Phase is measured on the original Y, but prediction uses rounded V3.
-pub(super) fn adaptive_pass(y:&[u16],c:&[u16],v:&mut [u16],m:&FieldMeta,g:&Geometry){
+#[derive(Default)]
+pub(super) struct AdaptiveScratch {
+    raw:Vec<f64>,tmp:Vec<f64>,ch:Vec<f64>,amp:Vec<f64>,gate:Vec<f64>,
+    envelope:Vec<C>,unit:Vec<C>,
+}
+
+// Each harmonic has independent feedback. Interleave the three recurrences
+// without changing the order of the sections or the arithmetic in a lane.
+fn sos_three(buf:&mut [[f64;3]]){
+    let last=buf.len()-22;
+    for j in 1..=21{
+        for h in 0..3{
+            buf[21-j][h]=2.0*buf[21][h]-buf[21+j][h];
+            buf[last+j][h]=2.0*buf[last][h]-buf[last-j][h];
+        }
+    }
+    for pass in 0..2{
+        let mut state=ZI;
+        let start=buf[if pass==0{0}else{buf.len()-1}];
+        for h in 0..3{
+            for z in &mut state[h]{z[0]*=start[h];z[1]*=start[h];}
+        }
+        let mut step=|a:&mut [f64;3]|{
+            for section in 0..3{
+                for h in 0..3{
+                    let p=&SOS[h][section];
+                    let z=&mut state[h][section];
+                    let x=a[h];
+                    let y=p[0]*x+z[0];
+                    z[0]=p[1]*x-p[3]*y+z[1];
+                    z[1]=p[2]*x-p[4]*y;
+                    a[h]=y;
+                }
+            }
+        };
+        if pass==0{buf.iter_mut().for_each(&mut step);}else{buf.iter_mut().rev().for_each(&mut step);}
+    }
+}
+
+pub(super) fn adaptive_pass(y:&[u16],c:&[u16],v:&mut [u16],m:&FieldMeta,g:&Geometry,w:&mut AdaptiveScratch){
+    use std::mem::take;
     let s=g.shape();
-    let ch=analysis_blur_packed(Vec::new(),&mut Vec::new(),&chroma_magnitude_rows(Vec::new(),c,s),s,1.2,5.0);
-    let needed=phase_rows(&ch,m,g,3500.0);
+    w.raw=chroma_magnitude_rows(take(&mut w.raw),c,s);
+    w.ch=analysis_blur_packed(take(&mut w.ch),&mut w.tmp,&w.raw,s,1.2,5.0);
+    let needed=phase_rows(&w.ch,m,g,3500.0);
     if !needed.iter().any(|&v|v){return}
-    let e=masked_envelope(Vec::new(),y,s,1.254/FS,9.0,&needed);
-    let (a,unit)=phase_and_unit(Vec::new(),Vec::new(),&e,s);
-    let amp=analysis_blur_packed(Vec::new(),&mut Vec::new(),&a,s,1.4,6.0);
-    let gate=weights_rows(Vec::new(),&ch,&amp,m,g,3500.0,8500.0,850.0,2300.0);
+    w.envelope=masked_envelope(take(&mut w.envelope),y,s,1.254/FS,9.0,&needed);
+    (w.raw,w.unit)=phase_and_unit(take(&mut w.raw),take(&mut w.unit),&w.envelope,s);
+    w.amp=analysis_blur_packed(take(&mut w.amp),&mut w.tmp,&w.raw,s,1.4,6.0);
+    w.gate=weights_rows(take(&mut w.gate),&w.ch,&w.amp,m,g,3500.0,8500.0,850.0,2300.0);
+    let (gate,unit)=(&w.gate,&w.unit);
     let bands=[(1,10.0,0.45),(2,9.0,0.95),(3,7.0,0.90)];
     let ac=bands.map(|(h,_,_)|carrier(s.w,h as f64*1.254/FS));
     let filters=bands.map(|(_,sigma,_)|ComplexRowFilter::new_fft(s.w,sigma,R));
-    v.par_chunks_mut(s.w).enumerate().for_each_init(||{
+    v.par_chunks_mut(s.w).with_min_len(5).enumerate().for_each_init(||{
         let scratch:[ComplexRowScratch;3]=std::array::from_fn(|i|filters[i].scratch());
         (vec![C::default();s.w],vec![C::default();s.w],vec![C::default();s.w],
-         vec![0.0;s.w],vec![0.0;s.w],Vec::with_capacity(s.w+42),scratch)
-    },|(input,env,refs,pred,total,buf,scratch),(r,row)|{
+         vec![[0.0;3];s.w+42],scratch)
+    },|(input,env,refs,buf,scratch),(r,row)|{
         let start=r*s.w;
         let pg=&gate[start..start+s.w];
         if pg.iter().all(|&v|v==0.0){return}
-        total.fill(0.0);
-        for (h,&(order,_,k)) in bands.iter().enumerate(){
+
+        for (h,&(order,_,_)) in bands.iter().enumerate(){
             for x in 0..s.w{
                 refs[x]=ac[h][x].conj()*unit[start+x].powu(order);
                 input[x]=refs[x].conj()*row[x] as f64;
             }
             filters[h].apply(input,env,&mut scratch[h]);
-            for x in 0..s.w{pred[x]=(env[x]*refs[x]).re*2.0;}
-            sos_row(pred,h,buf);
-            for x in g.x0..g.x1{total[x]+=k*pg[x]*buf[21+x];}
+            for x in 0..s.w{buf[21+x][h]=(env[x]*refs[x]).re*2.0;}
         }
-        for x in g.x0..g.x1{row[x]=u16_round(row[x] as f64-total[x]);}
+        sos_three(buf);
+        for x in g.x0..g.x1{
+            let mut total=0.0;
+            for h in 0..3{total+=bands[h].2*pg[x]*buf[21+x][h];}
+            row[x]=u16_round(row[x] as f64-total);
+        }
     });
 }
 
@@ -144,5 +189,25 @@ mod reuse_tests {
                 w.retired=Some(b);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod exact_speed_tests {
+    use super::*;
+    #[test]
+    fn interleaved_sos_matches_independent_passes(){
+        let mut rows=vec![[0.0;3];1135+42];
+        for (i,row) in rows[21..1156].iter_mut().enumerate(){
+            for h in 0..3{row[h]=((i*97+h*431)%997) as f64-498.0;}
+        }
+        let original=rows.clone();
+        sos_three(&mut rows);
+        for h in 0..3{
+            let input:Vec<_>=original[21..1156].iter().map(|r|r[h]).collect();
+            let mut reference=Vec::new();
+            sos_row(&input,h,&mut reference);
+            for (r,&v) in rows.iter().zip(&reference){assert_eq!(r[h].to_bits(),v.to_bits());}
+        }
     }
 }

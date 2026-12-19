@@ -13,6 +13,7 @@ const ZI:[[[Real;2];3];3]=[
 [[0.036191041131291415,-0.02783431293715098],[-0.03770115935468247,-0.037701159354682455],[0.0,0.0]],
 [[0.007806125623832542,-0.005741114389319634],[-0.009316243847223592,-0.009316243847223592],[0.0,0.0]],
 [[0.002944708224398306,-0.0019572644849096916],[-0.004454826447789355,-0.004454826447789357],[0.0,0.0]]];
+#[cfg(test)]
 fn sos_row(row:&[Real],h:usize,v:&mut Vec<Real>){
     let edge=21;
     v.clear();
@@ -132,11 +133,14 @@ struct Temporal {lo:Vec<Real>,ch:Vec<Real>,g:Vec<Real>,valid:Vec<Real>,edge:Vec<
 
 // V2 measures the analytic chroma amplitude on the cropped field.
 fn hilbert_gate(c:&[u16],g:&Geometry,crop:Shape)->Vec<Real>{
-    let mut planner=rustfft::FftPlanner::<Real>::new();
-    let f=planner.plan_fft_forward(crop.w);
-    let inv=planner.plan_fft_inverse(crop.w);
+    static FFT:std::sync::OnceLock<(std::sync::Arc<dyn rustfft::Fft<Real>>,std::sync::Arc<dyn rustfft::Fft<Real>>)>=std::sync::OnceLock::new();
+    debug_assert_eq!(crop.w,922);
+    let (f,inv)=FFT.get_or_init(||{
+        let mut planner=rustfft::FftPlanner::<Real>::new();
+        (planner.plan_fft_forward(crop.w),planner.plan_fft_inverse(crop.w))
+    });
     let mut a=vec![0.0;crop.len()];
-    a.par_chunks_mut(crop.w).enumerate().for_each_init(
+    a.par_chunks_mut(crop.w).with_min_len(6).enumerate().for_each_init(
         ||(vec![C::default();crop.w],vec![C::default();f.get_inplace_scratch_len().max(inv.get_inplace_scratch_len())]),
         |(row,tmp),(r,dst)|{
             let start=(r+24)*g.width+g.x0;
@@ -151,34 +155,42 @@ fn hilbert_gate(c:&[u16],g:&Geometry,crop:Shape)->Vec<Real>{
 }
 
 // V3 uses the rounded V2 output and its own nearest-boundary chroma gate.
-fn fixed_pass(base:&[Real],c:&[u16],g:&Geometry)->Vec<u16>{
+fn fixed_pass(base:&[Real],c:&[u16],g:&Geometry,out:&mut Vec<u16>,modulated:&mut Vec<C>,vertical:&mut Vec<C>){
     let s=g.shape();
     let carr=carrier(s.w,0.25);
-    let modulated:Vec<C>=c.iter().enumerate().map(|(i,&v)|carr[i%s.w]*(v as Real-32767.0)).collect();
-    let ch=blur(&modulated,s,1.0,10.0,N);
+    modulated.resize(s.len(),C::default());
+    modulated.par_chunks_mut(s.w).with_min_len(8).zip(c.par_chunks(s.w)).for_each(|(dst,row)|{
+        for ((d,&v),&phase) in dst.iter_mut().zip(row).zip(&carr){*d=phase*(v as Real-32767.0);}
+    });
+    *vertical=vertical_nearest_one(modulated,s,std::mem::take(vertical));
+    let filter=ComplexRowFilter::new(s.w,10.0,N);
     let taper=spatial_taper(g);
     let bands=[(1.26,13.0,0.87,300.0),(2.51,9.0,0.97,220.0),(0.627,19.0,0.35,300.0)];
     let fc=bands.map(|(f,_,_,_)|carrier(s.w,f/FS));
-    let plan=MultiEnvelopePlan::<3>::new(s.w,bands.map(|(f,sigma,_,_)|(f/FS,sigma)));
-    let mut out:Vec<u16>=base.iter().map(|&v|u16_round(v)).collect();
-    out.par_chunks_mut(s.w).enumerate().skip(22).take(285-22).for_each_init(
-        ||(plan.scratch(),vec![C::default();s.w],vec![0.0;s.w]),
-        |(scratch,e,corr),(r,dst)|{
+    static PLAN:std::sync::OnceLock<MultiEnvelopePlan<3>>=std::sync::OnceLock::new();
+    let plan=PLAN.get_or_init(||MultiEnvelopePlan::new(s.w,bands.map(|(f,sigma,_,_)|(f/FS,sigma))));
+    // V2 has already rounded every sample to an unsigned 16-bit value.
+    out.resize(s.len(),0);
+    out.par_iter_mut().with_min_len(8192).zip(base.par_iter()).for_each(|(d,&v)|*d=v as u16);
+    out.par_chunks_mut(s.w).with_min_len(6).enumerate().skip(22).take(285-22).for_each_init(
+        ||(plan.scratch(),vec![C::default();s.w],vec![0.0;s.w],filter.scratch(),vec![0.0;s.w]),
+        |(scratch,e,corr,fs,gate),(r,dst)|{
             let start=r*s.w;
             let input=&base[start..start+s.w];
+            filter.apply(&vertical[start..start+s.w],e,fs);
+            for x in g.x0..g.x1{gate[x]=smooth((2.0*magnitude(e[x])-1500.0)/5500.0);}
+            if gate[g.x0..g.x1].iter().all(|&v|v==0.0){return}
             plan.forward_row(input,scratch);
             corr.fill(0.0);
             for (lane,&(_,_,k,th)) in bands.iter().enumerate(){
                 plan.nearest_band(lane,input,e,g.x0,g.x1,scratch);
                 for x in g.x0..g.x1{
                     let q=e[x]*2.0;
-                    let gate=smooth((2.0*magnitude(ch[start+x])-1500.0)/5500.0);
-                    corr[x]+=(q*fc[lane][x].conj()).re*gate*((magnitude(q)-th)/(2.0*th)).clamp(0.0,1.0)*k;
+                    corr[x]+=(q*fc[lane][x].conj()).re*gate[x]*((magnitude(q)-th)/(2.0*th)).clamp(0.0,1.0)*k;
                 }
             }
             for x in g.x0..g.x1{dst[x]=u16_round(input[x]-0.85*corr[x]*taper[start+x]);}
         });
-    out
 }
 
 // Finite Gaussian filtering with reflected boundaries.
@@ -201,7 +213,8 @@ fn analysis_blur_packed(mut out:Vec<Real>,tmp:&mut Vec<Real>,a:&[Real],s:Shape,s
     out
 }
 fn combined_temporal_envelopes([mut a,mut b]:[Vec<C>;2],input:&[Real],s:Shape,top:usize,bottom:usize,x0:usize,x1:usize)->(Vec<C>,Vec<C>){
-    let plan=CombinedTemporalPlan::new(s.w,x0,x1,[(1.881/FS,9.0),(3.135/FS,8.0)]);
+    static PLAN:std::sync::OnceLock<CombinedTemporalPlan>=std::sync::OnceLock::new();
+    let plan=PLAN.get_or_init(||CombinedTemporalPlan::new(s.w,x0,x1,[(1.881/FS,9.0),(3.135/FS,8.0)]));
     a.resize(s.len(),C::default());b.resize(s.len(),C::default());
     a.par_chunks_mut(s.w).with_min_len(parallel_min_len().max(4)).zip(b.par_chunks_mut(s.w)).zip(input.par_chunks(s.w)).enumerate()
         .for_each_init(||plan.scratch(),|scratch,(r,((a,b),row))|{
@@ -228,19 +241,37 @@ fn chroma_magnitude_rows(mut out:Vec<Real>,c:&[u16],s:Shape)->Vec<Real>{
     out
 }
 // V5 removes horizontal low frequencies before demodulating each input.
-fn highpass_envelope(input:&[u16],s:Shape,cycles:f64,sigma:Real)->Vec<C>{
-    let a:Vec<Real>=input.iter().map(|&v|v as Real).collect();
-    let low=gaussian(&a,s,18.0,false,R);
+// Keep each low-pass result in row scratch. The real FFT path uses
+// the same complex transform with zero imaginary input and discards im.
+fn highpass_rows<T:Send>(input:&[u16],s:Shape,cycles:f64,sigma:Real,out:&mut [T],convert:impl Fn(C)->T+Sync){
+    let low=ComplexRowFilter::new(s.w,18.0,R);
+    let band=ComplexRowFilter::new(s.w,sigma,R);
     let carr=carrier(s.w,cycles);
-    let e:Vec<C>=a.iter().zip(low).enumerate().map(|(i,(&v,l))|carr[i%s.w]*(v-l)).collect();
-    let mut out=gaussian(&e,s,sigma,false,R);
-    out.iter_mut().for_each(|v|*v*=2.0);
-    out
+    out.par_chunks_mut(s.w).with_min_len(6).zip(input.par_chunks(s.w)).for_each_init(
+        ||(vec![C::default();s.w],vec![C::default();s.w],low.scratch(),band.scratch()),
+        |(a,b,ls,bs),(dst,row)|{
+            for (v,&x) in a.iter_mut().zip(row){*v=C::new(x as Real,0.0);}
+            low.apply(a,b,ls);
+            for ((v,l),&p) in a.iter_mut().zip(b.iter()).zip(&carr){*v=p*(v.re-l.re);}
+            band.apply(a,b,bs);
+            for (v,&x) in dst.iter_mut().zip(b.iter()){*v=convert(x*2.0);}
+        });
+}
+fn line_amplitude(a:&[C],s:Shape,out:&mut [Real]){
+    out.par_chunks_mut(s.w).with_min_len(8).enumerate().for_each(|(r,dst)|{
+        let f=(r+2)%s.h;
+        let b=(r+s.h-2)%s.h;
+        for (((v,&q),&next),&prev) in dst.iter_mut().zip(&a[r*s.w..]).zip(&a[f*s.w..]).zip(&a[b*s.w..]){
+            *v=magnitude((q*2.0-next-prev)*0.25);
+        }
+    });
 }
 // Scratch belongs to a single stream. Only retired history may be recycled.
 #[derive(Default)]
 pub(super) struct Workspace {
     notch:NotchBuffers,
+    adaptive:super::pal::AdaptiveScratch,
+    fixed:Vec<u16>,modulated:Vec<C>,vertical:Vec<C>,amp:Vec<Real>,
     raw:Vec<Real>,tmp:Vec<Real>,base:Vec<Real>,crop:Vec<Real>,pub(super) retired:Option<Prepared>,
 }
 pub(super) fn prepare(y:&[u16],c:&[u16],m:&FieldMeta,g:&Geometry)->Prepared{
@@ -279,24 +310,30 @@ pub(super) fn prepare_reusing(work:&mut Workspace,y:&[u16],c:&[u16],m:&FieldMeta
     if spatial_strength==0.0 {
         spatial.copy_from_slice(base);
     }else{
-        let mut v=fixed_pass(base,c,g);
-        super::pal::adaptive_pass(y,c,&mut v,m,g);
-        for ((dst,&b),&a) in spatial.iter_mut().zip(base.iter()).zip(&v){
+        let v=&mut work.fixed;
+        fixed_pass(base,c,g,v,&mut work.modulated,&mut work.vertical);
+        super::pal::adaptive_pass(y,c,v,m,g,&mut work.adaptive);
+        for ((dst,&b),&a) in spatial.iter_mut().zip(base.iter()).zip(v.iter()){
             *dst=b+(a as Real-b)*spatial_strength;
         }
     }
     let spatial_seconds=began.elapsed().as_secs_f64();
     let began=Instant::now();
-    let raw:Vec<Real>=highpass_envelope(c,s,0.25,6.0).into_iter().map(magnitude).collect();
-    let ch=analysis_blur_packed(old.ch,&mut work.tmp,&raw,s,1.2,5.0);
-    let e=highpass_envelope(y,s,1.254/FS,9.0);
-    let (a,_)=phase_and_unit(Vec::new(),Vec::new(),&e,s);
-    let amp=analysis_blur_packed(Vec::new(),&mut work.tmp,&a,s,1.4,6.0);
+    work.raw.resize(s.len(),0.0);
+    highpass_rows(c,s,0.25,6.0,&mut work.raw,magnitude);
+    let ch=analysis_blur_packed(old.ch,&mut work.tmp,&work.raw,s,1.2,5.0);
+    // V3 modulation is dead. Reuse its buffer for V5 without sharing
+    // either stage's chroma estimate or changing any filter weights.
+    work.modulated.resize(s.len(),C::default());
+    highpass_rows(y,s,1.254/FS,9.0,&mut work.modulated,|v|v);
+    line_amplitude(&work.modulated,s,&mut work.raw);
+    work.amp=analysis_blur_packed(take(&mut work.amp),&mut work.tmp,&work.raw,s,1.4,6.0);
+    let amp=&work.amp;
     let detail_seconds=began.elapsed().as_secs_f64();
     let began=Instant::now();
     work.tmp=real_fir_into(&spatial,s,0.65,true,take(&mut work.tmp));
     let lo=real_fir_into(&work.tmp,s,5.0,false,old.lo);
-    let weight=weights_rows(old.g,&ch,&amp,m,g,4200.0,7000.0,1000.0,2200.0);
+    let weight=weights_rows(old.g,&ch,amp,m,g,4200.0,7000.0,1000.0,2200.0);
 
     let valid=(0..s.h).map(|r|if valid_row(m,r){1.0}else{0.0}).collect();
     let mut edge=old.edge;
