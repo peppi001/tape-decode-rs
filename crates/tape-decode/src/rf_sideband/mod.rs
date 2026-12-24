@@ -235,3 +235,52 @@ fn map_from_sync(freq: &[f32]) -> Signal {
     let carrier = mean(freq, 140);
     gate(&map(|i| if carrier[i] < 3.82 { 1.0 } else { 0.0 }), 710, 130, 90)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_sideband_t_reference() {
+        // Integer FM phase steps and deterministic dither avoid differences
+        // in trigonometric functions between platforms.
+        let mut phase = 0usize;
+        let input = map(|i| {
+            phase = (phase + match i % 400 {
+                0..=159 => 11,
+                160..=169 => 8,
+                170..=179 => 12,
+                180..=189 => 9,
+                190..=199 => 11,
+                _ => 10,
+            }) % 100;
+            let v = (6500.0 * (phase as f64 * std::f64::consts::TAU / 100.0).sin()).round();
+            let dither = ((i as u64 * 214013 + 2531011) >> 12) % 259;
+            (v as f32 + dither as f32 - 129.0) / 32768.0
+        });
+        // Samples 4160..4224 of the independent SciPy T pipeline, in s16 units.
+        let expected: [i16; 64] = [
+            -5993, -6605, -5870, -3506, -274, 3129, 5894, 6994,
+            6443, 4010, -1279, -6007, -7783, -5412, -618, 4106,
+            6694, 6070, 3131, -1001, -4032, -6110, -6255, -3623,
+            590, 4583, 6642, 5757, 2919, -843, -4802, -6530,
+            -5639, -2194, 2085, 5482, 6687, 5011, 1554, -2533,
+            -5403, -6338, -5073, -1528, 2694, 5872, 6683, 4547,
+            800, -3240, -5954, -6318, -4508, -804, 3180, 6000,
+            6623, 4551, 967, -3041, -5937, -6591, -4961, -1188,
+        ];
+        let mut out = vec![0.0; PAYLOAD];
+        SidebandT::default().process(&input, &mut out).unwrap();
+        for (i, v) in expected.iter().enumerate() {
+            let error = out[4160 - HALO + i] * 32768.0 - f32::from(*v);
+            assert!(error.abs() <= 3.0, "sample {i}, error {error}");
+        }
+    }
+
+    #[test]
+    fn silence_and_partial_tail() {
+        let mut out = [1.0; 31];
+        SidebandT::default().process(&vec![0.0; 2 * HALO + out.len()], &mut out).unwrap();
+        assert_eq!(out, [0.0; 31]);
+    }
+}

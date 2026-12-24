@@ -114,6 +114,31 @@ tape-decode decode \
   --metadata-out output.tbc.json input.flac
 ```
 
+### Experimental RF sideband T
+
+Add `--rf-sideband-t` to `decode` for PAL VHS at 40 MS/s with the standard
+VHS RF filters. Leave it off for the original signal path. This trial targets
+repeated light and dark contours beside high-contrast transitions. Compare a
+short section with and without the flag before processing a whole capture.
+
+```bash
+tape-decode decode --profile PAL_VHS --frequency 40 --input-format flac \
+  --rf-sideband-t --ire0-adjust backporch --mt-threads 5 \
+  --luma-out trial.tbc --chroma-out trial_chroma.tbc \
+  --metadata-out trial.tbc.json capture.flac
+```
+
+The filter processes the shared RF stream before FM demodulation, including
+the Z conditioning stage, smooth passband, adaptive sideband balance and
+sync protection. Both luma and chroma receive the processed RF. It needs no
+external scripts or intermediate files. It does extra work and can soften
+detail. Use the original capture, without a separate Z or T preprocessing pass.
+The experimental path rounds internally to the same signed 16-bit grid as
+the test captures and reports output overflow instead of silently clipping.
+Other restoration switches remain independent.
+
+### Manual FIR
+
 Manual FIR uses the identity-seed basis (0.260 us target, -10% even, +10% odd).
 The default delay rounds to 10 samples at 40 MSPS and 5 samples at
 17.8977273 MSPS, matching the proven manual settings of 0.250 us and
