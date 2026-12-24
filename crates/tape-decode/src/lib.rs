@@ -2,6 +2,7 @@
 
 mod decode;
 pub mod crosshatch;
+pub mod rf_sideband;
 mod manual_fir;
 pub use manual_fir::ManualFir;
 mod optimized;
