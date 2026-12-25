@@ -114,25 +114,27 @@ tape-decode decode \
   --metadata-out output.tbc.json input.flac
 ```
 
-### Experimental RF sideband T
+### Experimental RF ghost removal
 
-Add `--rf-sideband-t` to `decode` for PAL VHS at 40 MS/s with the standard
+Add `--ghost-remove` to `decode` for PAL VHS at 40 MS/s with the standard
 VHS RF filters. Leave it off for the original signal path. This trial targets
 repeated light and dark contours beside high-contrast transitions. Compare a
 short section with and without the flag before processing a whole capture.
 
 ```bash
 tape-decode decode --profile PAL_VHS --frequency 40 --input-format flac \
-  --rf-sideband-t --ire0-adjust backporch --mt-threads 5 \
+  --ghost-remove --ire0-adjust backporch --mt-threads 5 \
   --luma-out trial.tbc --chroma-out trial_chroma.tbc \
   --metadata-out trial.tbc.json capture.flac
 ```
 
-The filter processes the shared RF stream before FM demodulation, including
-the Z conditioning stage, smooth passband, adaptive sideband balance and
+The filter processes the shared RF stream before FM demodulation, with both corrections enabled together.
+It first applies adaptive phase correction at dark-to-light transitions (H),
+then runs the original falling-edge treatment (T), including RF conditioning,
+smooth passband shaping, adaptive sideband balance and
 sync protection. Both luma and chroma receive the processed RF. It needs no
 external scripts or intermediate files. It does extra work and can soften
-detail. Use the original capture, without a separate Z or T preprocessing pass.
+detail. Use the original capture, without a separate H or T preprocessing pass.
 The experimental path rounds internally to the same signed 16-bit grid as
 the test captures and reports output overflow instead of silently clipping.
 Other restoration switches remain independent.

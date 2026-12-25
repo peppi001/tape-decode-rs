@@ -149,9 +149,9 @@ struct DecodeArgs {
     /// Input RF sample rate in MHz; Hz, kHz, MHz, M, and k suffixes are accepted.
     #[arg(long, value_parser = parse_frequency)]
     frequency: Option<f64>,
-    /// Experimental RF sideband T correction for 40 MS/s PAL VHS, before demodulation.
+    /// Experimental RF ghost removal for 40 MS/s PAL VHS, before demodulation.
     #[arg(long)]
-    rf_sideband_t: bool,
+    ghost_remove: bool,
     /// Input sample offset to seek before decoding.
     #[arg(long)]
     offset: Option<u64>,
@@ -477,7 +477,7 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
         (None, Some(path)) => load_profile_file(path)?,
         _ => bail!("exactly one of --profile or --profile-file is required"),
     };
-    if cli.rf_sideband_t {
+    if cli.ghost_remove {
         let p = &profile.decoder_params;
         if cli.frequency.unwrap_or(40.0) != 40.0
             || profile.sys_params.color_system != tape_decode::ColorSystem::Pal
@@ -485,7 +485,7 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
             || p.video_lpf_extra != 5_910_000.0 || p.video_lpf_extra_order != 20
             || p.video_bpf.is_some()
         {
-            bail!("--rf-sideband-t requires 40 MS/s PAL VHS with the standard VHS RF filters");
+            bail!("--ghost-remove requires 40 MS/s PAL VHS with the standard VHS RF filters");
         }
     }
     let mut request = DecodeRequest {
@@ -593,8 +593,8 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
             .with_context(|| format!("failed to open input {}", cli.infile.display()))?
     };
     let mut source = open_source(input_file, cli.input_format.into())?;
-    if cli.rf_sideband_t {
-        source = Box::new(crate::sideband::FilteredSource::new(source));
+    if cli.ghost_remove {
+        source = Box::new(crate::ghost_remove::FilteredSource::new(source));
     }
     let mut reader = DecodeReader::new(source);
     let start_offset = cli.offset.unwrap_or(0);

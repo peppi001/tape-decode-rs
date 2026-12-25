@@ -2,13 +2,13 @@
 use crate::reader::SampleSource;
 use anyhow::{bail, Result};
 use rayon::prelude::*;
-use tape_decode::rf_sideband::{SidebandT, HALO, PAYLOAD};
+use tape_decode::ghost_remove::{GhostRemove, HALO, PAYLOAD};
 
 const BATCH: usize = 16 * PAYLOAD;
 
 pub struct FilteredSource {
     source: Box<dyn SampleSource>,
-    filter: SidebandT,
+    filter: GhostRemove,
     // At refill, the first HALO entries are history. The rest is lookahead.
     raw: Vec<f32>,
     ready: Vec<f32>,
@@ -21,7 +21,7 @@ impl FilteredSource {
     pub fn new(source: Box<dyn SampleSource>) -> Self {
         Self {
             source,
-            filter: SidebandT::default(),
+            filter: GhostRemove::default(),
             raw: vec![0.0; HALO],
             ready: Vec::new(),
             cursor: 0,

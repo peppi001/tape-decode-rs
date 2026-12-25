@@ -6,7 +6,7 @@ mod metadata;
 mod os;
 mod profiles;
 mod reader;
-mod sideband;
+mod ghost_remove;
 mod writer;
 
 fn main() {
