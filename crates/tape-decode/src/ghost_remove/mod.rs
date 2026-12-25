@@ -110,13 +110,66 @@ fn measure<T>(counter: fn(&mut GhostTiming) -> &mut Duration, run: impl FnOnce()
     })
 }
 
+const SCALE: f32 = 40.0 / std::f32::consts::TAU;
+
+#[inline]
+fn scalar_sample(re: &[f32], im: &[f32], i: usize) -> f32 {
+    let j = at(i, -1);
+    let cross = im[i] * re[j] - re[i] * im[j];
+    let dot = re[i] * re[j] + im[i] * im[j];
+    cross.atan2(dot) * SCALE
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+
+#[cfg(target_arch = "x86_64")]
+fn vector_backend() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let reason = if std::env::var_os("TAPE_DECODE_GHOST_SCALAR").as_deref()
+            == Some(std::ffi::OsStr::new("1")) {
+            "scalar (override)"
+        } else if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            "scalar (CPU)"
+        } else {
+            // Different host math libraries need not round atan2f identically.
+            // Exercise the common carrier band and both scalar boundaries.
+            let mut phase = 0.0_f64;
+            let mut r = vec![0.0; N];
+            let mut q = vec![0.0; N];
+            for i in 0..N {
+                phase += if i < N / 2 {
+                    0.46 + i as f64 * (1.06 / N as f64)
+                } else {
+                    0.48 + ((i * 7919) % 4096) as f64 / 8192.0
+                };
+                let (s, c) = phase.sin_cos();
+                r[i] = (c * 8000.0) as f32;
+                q[i] = (s * 8000.0) as f32;
+            }
+            // SAFETY: both CPU features were checked above.
+            let result = unsafe { avx2::frequency(&r, &q) };
+            if result.iter().enumerate().all(|(i, v)| {
+                v.to_bits() == scalar_sample(&r, &q, i).to_bits()
+            }) {
+                tracing::debug!(target: "ghost_remove", "Ghost FM: AVX2 + FMA (self-test passed)");
+                return true;
+            }
+            "scalar (host atan2 mismatch)"
+        };
+        tracing::debug!(target: "ghost_remove", "Ghost FM: {}", reason);
+        false
+    })
+}
+
 fn frequency(re: &[f32], im: &[f32]) -> Signal {
-    measure(|t| &mut t.fm, || map(|i| {
-        let j = at(i, -1);
-        let cross = im[i] * re[j] - re[i] * im[j];
-        let dot = re[i] * re[j] + im[i] * im[j];
-        cross.atan2(dot) * (40.0 / std::f32::consts::TAU)
-    }))
+    #[cfg(target_arch = "x86_64")]
+    if vector_backend() {
+        // SAFETY: vector_backend checks AVX2 and FMA before enabling this path.
+        return measure(|t| &mut t.fm, || unsafe { avx2::frequency(re, im) });
+    }
+    measure(|t| &mut t.fm, || map(|i| scalar_sample(re, im, i)))
 }
 
 fn events(freq: &[f32], threshold: f32, scale: f32, rebound: Option<(f32, f32)>) -> Signal {
@@ -405,6 +458,24 @@ mod tests {
     fn reference_gate(x: &[f32], width: usize, delay: isize, smooth: usize) -> Signal {
         let m = peak(x, width);
         mean(&map(|i| m[at(i, -delay)]), smooth)
+    }
+
+    #[test]
+    fn fm_matches_scalar_across_quadrants_and_block_edges() {
+        let mut r = map(|i| (i as f64 * 0.66).cos() as f32 * 4137.0);
+        let mut q = map(|i| (i as f64 * 0.66).sin() as f32 * 4137.0);
+        for i in (0..N).step_by(113) {
+            r[i] = 0.0;
+            q[i] = -0.0;
+        }
+        for i in (3..N).step_by(251) {
+            r[i] = -r[i];
+            q[i] = -q[i];
+        }
+        let output = frequency(&r, &q);
+        for (i, value) in output.iter().enumerate() {
+            assert_eq!(value.to_bits(), scalar_sample(&r, &q, i).to_bits(), "sample {i}");
+        }
     }
 
     #[test]

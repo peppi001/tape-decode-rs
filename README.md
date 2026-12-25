@@ -149,6 +149,13 @@ input and parallel wall can overlap. Decoder wait sums time blocked on RF data a
 workers, while reader idle measures waits for demand. H, Z and T sum worker
 times. FFT, IFFT and FM (including atan2) are already included in those stages.
 
+On x86-64, ghost removal automatically tests AVX2/FMA against the host
+scalar FM calculation. Missing CPU features or a failed startup check leave
+the scalar implementation active. The vector path also falls back to scalar
+atan2 for exceptional carrier angles and uncertain rounding. Look for
+`Ghost FM` in the debug trace. For a comparison run with the same binary,
+prefix the command with `TAPE_DECODE_GHOST_SCALAR=1` to force scalar FM.
+
 ### Manual FIR
 
 Manual FIR uses the identity-seed basis (0.260 us target, -10% even, +10% odd).
