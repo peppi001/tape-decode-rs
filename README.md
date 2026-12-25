@@ -139,6 +139,15 @@ The experimental path rounds internally to the same signed 16-bit grid as
 the test captures and reports output overflow instead of silently clipping.
 Other restoration switches remain independent.
 
+For a performance trace, prefix the same decode command with
+`RUST_LOG=info,ghost_remove=debug` on Linux. With no RUST_LOG override,
+`decode --debug` also enables these counters. Reports are cumulative every
+400 million filtered samples (500 PAL field equivalents) and at shutdown.
+Read-ahead can put these counts ahead of the writer. Input and parallel wall
+times are elapsed times. Decoder wait sums time blocked on RF data across MT
+workers, while reader idle measures waits for demand. H, Z and T sum worker
+times. FFT, IFFT and FM (including atan2) are already included in those stages.
+
 ### Manual FIR
 
 Manual FIR uses the identity-seed basis (0.260 us target, -10% even, +10% odd).

@@ -593,8 +593,11 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
             .with_context(|| format!("failed to open input {}", cli.infile.display()))?
     };
     let mut source = open_source(input_file, cli.input_format.into())?;
+    let mut ghost_waits = None;
     if cli.ghost_remove {
-        source = Box::new(crate::ghost_remove::FilteredSource::new(source));
+        let filtered = crate::ghost_remove::FilteredSource::new(source);
+        ghost_waits = filtered.waits();
+        source = Box::new(filtered);
     }
     let mut reader = DecodeReader::new(source);
     let start_offset = cli.offset.unwrap_or(0);
@@ -694,7 +697,7 @@ fn run_decode(cli: DecodeArgs) -> Result<()> {
             threshold: cli.mt_threshold,
             trim_fraction: cli.mt_trim_fraction,
         };
-        decode_all_mt(reader, &mut writer, spec, mt, start_offset)?;
+        decode_all_mt(reader, &mut writer, spec, mt, start_offset, ghost_waits)?;
     }
     Ok(())
 }

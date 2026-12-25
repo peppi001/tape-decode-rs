@@ -5,7 +5,8 @@ mod taps;
 
 use num_complex::Complex32;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
 use std::sync::Arc;
 
 const N: usize = 32768;
@@ -76,13 +77,46 @@ fn unit(v: f32) -> f32 {
     v.clamp(0.0, 1.0)
 }
 
+/// Per-block elapsed time. The FFT and FM counters are subsets of H/Z/T.
+#[derive(Clone, Copy, Default)]
+pub struct GhostTiming {
+    pub h: Duration,
+    pub z: Duration,
+    pub t: Duration,
+    pub fft: Duration,
+    pub ifft: Duration,
+    pub fm: Duration,
+}
+
+thread_local! {
+    // No clock reads on the normal path. Each block stays on one worker.
+    static TIMING: Cell<Option<GhostTiming>> = const { Cell::new(None) };
+}
+
+#[inline]
+fn measure<T>(counter: fn(&mut GhostTiming) -> &mut Duration, run: impl FnOnce() -> T) -> T {
+    TIMING.with(|slot| {
+        if slot.get().is_none() {
+            return run();
+        }
+        let start = Instant::now();
+        let value = run();
+        let elapsed = start.elapsed();
+        // Fetch after running so nested counters are preserved.
+        let mut totals = slot.get().unwrap();
+        *counter(&mut totals) += elapsed;
+        slot.set(Some(totals));
+        value
+    })
+}
+
 fn frequency(re: &[f32], im: &[f32]) -> Signal {
-    map(|i| {
+    measure(|t| &mut t.fm, || map(|i| {
         let j = at(i, -1);
         let cross = im[i] * re[j] - re[i] * im[j];
         let dot = re[i] * re[j] + im[i] * im[j];
         cross.atan2(dot) * (40.0 / std::f32::consts::TAU)
-    })
+    }))
 }
 
 fn events(freq: &[f32], threshold: f32, scale: f32, rebound: Option<(f32, f32)>) -> Signal {
@@ -156,7 +190,9 @@ impl GhostRemove {
             input.extend_from_slice(x);
             scratch.resize(self.forward.get_scratch_len(), Complex32::default());
             let mut bins = self.forward.make_output_vec();
-            self.forward.process_with_scratch(input, &mut bins, scratch).unwrap();
+            measure(|t| &mut t.fft, || {
+                self.forward.process_with_scratch(input, &mut bins, scratch).unwrap();
+            });
             bins
         })
     }
@@ -169,7 +205,9 @@ impl GhostRemove {
             bins.extend(s.iter().zip(&self.kernels[k as usize]).map(|(&v, &h)| v * h));
             scratch.resize(self.inverse.get_scratch_len(), Complex32::default());
             let mut out = self.inverse.make_output_vec();
-            self.inverse.process_with_scratch(bins, &mut out, scratch).unwrap();
+            measure(|t| &mut t.ifft, || {
+                self.inverse.process_with_scratch(bins, &mut out, scratch).unwrap();
+            });
             out
         })
     }
@@ -277,6 +315,21 @@ impl GhostRemove {
         })
     }
 
+    /// Execute exactly the normal block path with worker-local counters.
+    pub fn process_timed(&self, input: &[f32], out: &mut [f32]) -> anyhow::Result<GhostTiming> {
+        struct Reset<'a>(&'a Cell<Option<GhostTiming>>, Option<GhostTiming>);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        TIMING.with(|slot| {
+            let _reset = Reset(slot, slot.replace(Some(GhostTiming::default())));
+            self.process(input, out)?;
+            Ok(slot.get().unwrap())
+        })
+    }
+
     /// Input is normalized RF with HALO samples on each side of the output.
     /// At EOF a short final block is padded internally. No sample is inserted.
     pub fn process(&self, input: &[f32], out: &mut [f32]) -> anyhow::Result<()> {
@@ -287,22 +340,24 @@ impl GhostRemove {
         for (v, &sample) in x.iter_mut().zip(input) {
             *v = sample * 32768.0;
         }
-        self.correct_rising_edges(&mut x);
-        let z = self.condition(&x);
-        let s = self.spectrum(&z);
-        let freq = self.fm(&s);
-        let pulse = map_from_sync(&freq);
-        let correction = self.compensate(&s, &freq);
-        let projected = self.filter(&s, Project);
-        let restored = self.filter(&self.spectrum(&correction), Inverse);
-        for (j, dst) in out.iter_mut().enumerate() {
-            let i = HALO + j;
-            let value = (z[i] + (1.0 - pulse[i]) * (restored[i] - projected[i])).round_ties_even();
-            anyhow::ensure!(value.is_finite() && (-32768.0..=32767.0).contains(&value),
-                "--ghost-remove: RF overflow or non-finite sample; reduce input level");
-            *dst = value / 32768.0;
-        }
-        Ok(())
+        measure(|t| &mut t.h, || self.correct_rising_edges(&mut x));
+        let z = measure(|t| &mut t.z, || self.condition(&x));
+        measure(|t| &mut t.t, || {
+            let s = self.spectrum(&z);
+            let freq = self.fm(&s);
+            let pulse = map_from_sync(&freq);
+            let correction = self.compensate(&s, &freq);
+            let projected = self.filter(&s, Project);
+            let restored = self.filter(&self.spectrum(&correction), Inverse);
+            for (j, dst) in out.iter_mut().enumerate() {
+                let i = HALO + j;
+                let value = (z[i] + (1.0 - pulse[i]) * (restored[i] - projected[i])).round_ties_even();
+                anyhow::ensure!(value.is_finite() && (-32768.0..=32767.0).contains(&value),
+                    "--ghost-remove: RF overflow or non-finite sample; reduce input level");
+                *dst = value / 32768.0;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -350,6 +405,21 @@ mod tests {
     fn reference_gate(x: &[f32], width: usize, delay: isize, smooth: usize) -> Signal {
         let m = peak(x, width);
         mean(&map(|i| m[at(i, -delay)]), smooth)
+    }
+
+    #[test]
+    fn profiling_preserves_samples_and_resets_after_errors() {
+        let filter = GhostRemove::default();
+        let input = map(|i| (i as f32 * 0.67).sin() * 0.1);
+        let mut plain = vec![0.0; PAYLOAD];
+        let mut timed = plain.clone();
+        filter.process(&input, &mut plain).unwrap();
+        assert!(filter.process_timed(&input[..N-1], &mut timed).is_err());
+        assert!(TIMING.with(|s| s.get().is_none()));
+        let t = filter.process_timed(&input, &mut timed).unwrap();
+        assert!(TIMING.with(|s| s.get().is_none()));
+        assert_eq!(plain, timed);
+        assert!(t.fft + t.ifft + t.fm <= t.h + t.z + t.t);
     }
 
     #[test]

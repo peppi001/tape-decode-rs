@@ -9,6 +9,7 @@ use anyhow::{anyhow, bail, Result};
 use tape_decode::{Decoder, DecoderMetadata, DecoderSpec, LumaOutput, WriteableField, BLOCKSIZE};
 
 use crate::reader::DecodeReader;
+use crate::ghost_remove::Waits;
 use crate::writer::DecodeWriter;
 
 /// Stream `reader` from its current position (the stream start) through
@@ -216,6 +217,7 @@ const TAPE_READ_BLOCK: usize = 1 << 20;
 const TAPE_READ_AHEAD: u64 = 8 << 20;
 
 struct Tape {
+    waits: Option<Arc<Waits>>,
     /// Buffered input and its bookkeeping. A plain mutex (rather than an
     /// `RwLock`) suffices now that the read syscall happens off-lock in the
     /// forerunner: every critical section here is a short copy or append.
@@ -268,8 +270,9 @@ impl Tape {
     /// the rest of the decode. `reserve` is the first sample the first reader
     /// will need. The returned handle must be passed to [`Tape::shutdown`]
     /// once decoding finishes so the thread is joined.
-    fn new(source: DecodeReader, reserve: u64) -> Arc<Self> {
+    fn new(source: DecodeReader, reserve: u64, waits: Option<Arc<Waits>>) -> Arc<Self> {
         let tape = Arc::new(Self {
+            waits,
             state: Mutex::new(BufState {
                 buf: Vec::new(),
                 start: 0,
@@ -388,7 +391,11 @@ impl Tape {
                 state.demand = target;
                 self.more_demand.notify_one();
             }
+            let start = self.waits.as_ref().map(|_| std::time::Instant::now());
             state = self.data_ready.wait(state).unwrap();
+            if let (Some(w), Some(start)) = (&self.waits, start) {
+                w.data_ns.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
         }
     }
 
@@ -411,7 +418,11 @@ impl Tape {
                     if frontier < target {
                         break (target - frontier).min(TAPE_READ_BLOCK as u64) as usize;
                     }
+                    let start = self.waits.as_ref().map(|_| std::time::Instant::now());
                     state = self.more_demand.wait(state).unwrap();
+                    if let (Some(w), Some(start)) = (&self.waits, start) {
+                        w.demand_ns.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
                 }
             };
             // Read the next block with no lock held.
@@ -1022,9 +1033,10 @@ pub fn decode_all_mt(
     spec: Arc<DecoderSpec>,
     mt: MtParams,
     start_offset: u64,
+    waits: Option<Arc<Waits>>,
 ) -> Result<()> {
     let next_unassigned_needed = first_needed_offset(&spec, start_offset);
-    let tape = Tape::new(reader, next_unassigned_needed);
+    let tape = Tape::new(reader, next_unassigned_needed, waits);
     let spf = spec.samples_per_field();
     // A worker only needs to bank its own segment plus the handful of fields it
     // overlaps into the next segment to hand off (a one-field warm-up plus
