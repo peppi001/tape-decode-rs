@@ -65,7 +65,7 @@ unsafe fn angles(yf: __m128, xf: __m128) -> __m128 {
 pub(super) unsafe fn frequency(re: &[f32], im: &[f32]) -> Signal {
     assert_eq!(re.len(), N);
     assert_eq!(im.len(), N);
-    let mut out = vec![0.0; N];
+    let mut out = Signal::acquire();
     out[0] = scalar_sample(re, im, 0);
     let mut i = 1;
     while i + 4 <= N {
@@ -85,6 +85,43 @@ pub(super) unsafe fn frequency(re: &[f32], im: &[f32]) -> Signal {
     }
     for j in i..N {
         out[j] = scalar_sample(re, im, j);
+    }
+    out
+}
+
+// Keep the running f64 sum strictly sequential. Four consecutive sums
+// share a packed division and conversion, without a reciprocal estimate.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn mean(x: &[f32], width: usize) -> Signal {
+    let x: &[f32; N] = x.try_into().unwrap();
+    assert!((1..=N).contains(&width));
+    let mut out = Signal::acquire();
+    let left = width / 2;
+    let right = width - left;
+    let mut sum = (0..width)
+        .map(|j| x[(N + j - left) & (N - 1)] as f64)
+        .sum::<f64>();
+    let divisor = _mm256_set1_pd(width as f64);
+    for i in 0..left {
+        out[i] = (sum / width as f64) as f32;
+        sum += x[i + right] as f64 - x[N + i - left] as f64;
+    }
+    let mut i = left;
+    while i + 4 <= N - right {
+        let delta = |j: usize| x[j + right] as f64 - x[j - left] as f64;
+        let s1 = sum + delta(i);
+        let s2 = s1 + delta(i + 1);
+        let s3 = s2 + delta(i + 2);
+        let sums = _mm256_setr_pd(sum, s1, s2, s3);
+        sum = s3 + delta(i + 3);
+        let values = _mm256_cvtpd_ps(_mm256_div_pd(sums, divisor));
+        // SAFETY: Signal always holds N samples, and i + 4 <= N.
+        unsafe { _mm_storeu_ps(out.as_mut_ptr().add(i), values) };
+        i += 4;
+    }
+    for j in i..N {
+        out[j] = (sum / width as f64) as f32;
+        sum += x[(j + right) & (N - 1)] as f64 - x[j - left] as f64;
     }
     out
 }

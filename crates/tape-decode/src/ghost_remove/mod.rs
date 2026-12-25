@@ -13,7 +13,48 @@ const N: usize = 32768;
 pub const HALO: usize = 2048;
 pub const PAYLOAD: usize = N - 2 * HALO;
 
-type Signal = Vec<f32>;
+// Signals are one full RF block. Keep a bounded free list per worker.
+// Buffers are always initialized, but callers must overwrite every entry
+// before reading it, or use zeroed() for accumulators.
+thread_local! {
+    static FREE: RefCell<Vec<Vec<f32>>> = const { RefCell::new(Vec::new()) };
+}
+
+#[derive(Debug, PartialEq)]
+struct Signal(Vec<f32>);
+
+impl Signal {
+    fn acquire() -> Self {
+        Self(FREE.with(|pool| pool.borrow_mut().pop()).unwrap_or_else(|| vec![0.0; N]))
+    }
+
+    fn zeroed() -> Self {
+        let mut block = Self::acquire();
+        block.fill(0.0);
+        block
+    }
+}
+
+impl std::ops::Deref for Signal {
+    type Target = [f32];
+    fn deref(&self) -> &[f32] { &self.0[..N] }
+}
+
+impl std::ops::DerefMut for Signal {
+    fn deref_mut(&mut self) -> &mut [f32] { &mut self.0[..N] }
+}
+
+impl Drop for Signal {
+    fn drop(&mut self) {
+        let _ = FREE.try_with(|pool| {
+            let mut free = pool.borrow_mut();
+            if free.len() < 12 {
+                free.push(std::mem::take(&mut self.0));
+            }
+        });
+    }
+}
+
 type Spectrum = Vec<Complex32>;
 
 pub struct GhostRemove {
@@ -29,7 +70,11 @@ enum Filter {
 }
 
 fn map(mut f: impl FnMut(usize) -> f32) -> Signal {
-    (0..N).map(&mut f).collect()
+    let mut out = Signal::acquire();
+    for (i, dst) in out.iter_mut().enumerate() {
+        *dst = f(i);
+    }
+    out
 }
 
 // The FFT domain is periodic. All wrap-around samples are in the discarded halo.
@@ -39,6 +84,15 @@ fn at(i: usize, delta: isize) -> usize {
 }
 
 fn mean(x: &[f32], width: usize) -> Signal {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: this kernel needs AVX2 only, independent of the FM backend.
+        return unsafe { avx2::mean(x, width) };
+    }
+    scalar_mean(x, width)
+}
+
+fn scalar_mean(x: &[f32], width: usize) -> Signal {
     let start = -((width / 2) as isize);
     let mut sum = (0..width).map(|j| x[at(j, start)] as f64).sum::<f64>();
     map(|i| {
@@ -59,7 +113,7 @@ fn is_peak(x: &[f32], i: usize, radius: isize) -> bool {
 // Event trains are sparse and nonnegative. Scatter each peak over the
 // output interval containing it. For even widths the right side is longer.
 fn gate(x: &[f32], width: usize, delay: isize, smooth: usize) -> Signal {
-    let mut m = vec![0.0_f32; N];
+    let mut m = Signal::zeroed();
     let start = delay + (width / 2) as isize + 1 - width as isize;
     for (i, &v) in x.iter().enumerate() {
         if v > 0.0 {
@@ -195,7 +249,7 @@ fn events(freq: &[f32], threshold: f32, scale: f32, rebound: Option<(f32, f32)>)
 // per worker, never sharing mutable state between concurrent blocks.
 #[derive(Default)]
 struct Workspace {
-    input: Signal,
+    input: Vec<f32>,
     bins: Spectrum,
     scratch: Spectrum,
 }
@@ -257,7 +311,7 @@ impl GhostRemove {
             bins.clear();
             bins.extend(s.iter().zip(&self.kernels[k as usize]).map(|(&v, &h)| v * h));
             scratch.resize(self.inverse.get_scratch_len(), Complex32::default());
-            let mut out = self.inverse.make_output_vec();
+            let mut out = Signal::acquire();
             measure(|t| &mut t.ifft, || {
                 self.inverse.process_with_scratch(bins, &mut out, scratch).unwrap();
             });
@@ -279,7 +333,7 @@ impl GhostRemove {
         let slope = map(|i| f[at(i, 6)] - f[at(i, -6)]);
         let before = mean(&f, 20);
         let after = mean(&f, 19);
-        let mut phase = vec![0.0; N];
+        let mut phase = Signal::zeroed();
         for (i, &g) in slope.iter().enumerate() {
             if g <= 0.48 || g >= 3.6 || !is_peak(&slope, i, 14) {
                 continue;
@@ -296,6 +350,7 @@ impl GhostRemove {
                 }
             }
         }
+        drop((slope, f, before, after));
         for (i, v) in x.iter_mut().enumerate() {
             if phase[i] != 0.0 {
                 let (sin, cos) = phase[i].sin_cos();
@@ -307,19 +362,21 @@ impl GhostRemove {
     }
 
     // Reproduce the Z reference, including its s16 intermediate rounding.
-    fn condition(&self, x: &[f32]) -> Signal {
+    fn condition(&self, mut x: Signal) -> Signal {
         use Filter::*;
-        let s = self.spectrum(x);
+        let s = self.spectrum(&x);
         let area = gate(&events(&self.fm(&s), 0.38, 2.0, Some((0.02, 5.0))), 125, 16, 39);
         // H already rounded x. An empty mask makes this whole stage identity.
         if area.iter().all(|&v| v == 0.0) {
-            return x.to_vec();
+            return x;
         }
         let re = self.filter(&s, Eq);
         let im = self.filter(&s, EqQ);
         let f = mean(&frequency(&re, &im), 7);
         let delta = map(|i| (f[at(i,-6)] - f[at(i,6)] - 0.16).clamp(0.0, 1.8));
+        drop(f);
         let g = mean(&mean(&delta, 9), 9);
+        drop(delta);
         let a = map(|i| {
             let phase = (g[at(i,-17)] - 0.5 * g[at(i,-28)]) * 0.22;
             let (sin, cos) = if phase == 0.0 { (phase, 1.0) } else { phase.sin_cos() };
@@ -327,15 +384,17 @@ impl GhostRemove {
                 + 0.06 * re[at(i,10)] - 0.03 * re[at(i,-18)]
                 + (cos - 1.0) * re[i] - sin * im[i]).round_ties_even()
         });
+        drop((re, im, g, s));
         let s = self.spectrum(&a);
         let imp = events(&self.fm(&s), 0.65, 1.75, None);
         let edge = gate(&imp, 22, 3, 8);
         let tail = gate(&imp, 57, 45, 10);
         let band = self.filter(&s, Echo);
-        map(|i| {
+        for (i, value) in x.iter_mut().enumerate() {
             let mix = edge[i] * 0.09 - tail[i] * (1.0 - edge[i]) * 1.09;
-            (x[i] + area[i] * (a[i] - x[i] + mix * band[i])).round_ties_even()
-        })
+            *value = (*value + area[i] * (a[i] - *value + mix * band[i])).round_ties_even();
+        }
+        x
     }
 
     fn compensate(&self, s: &[Complex32], freq: &[f32]) -> Signal {
@@ -354,18 +413,21 @@ impl GhostRemove {
                 * unit((pl[i] - pn[i]) / (pl[i] + pn[i]))
         }), 15);
         let tilt = mean(&map(|i| unit((pl[i] - pu[i]) / (pl[i] + pu[i] + pn[i]))), 13);
+        drop((pl, pu, pn));
         let event = events(freq, 0.35, 1.8, Some((0.015, 6.0)));
         let edge = gate(&event, 27, 3, 8);
         let tail = gate(&event, 49, 42, 9);
-        let base = self.filter(s, Base);
+        drop(event);
+        let mut base = self.filter(s, Base);
         let ext = self.filter(s, Ext);
         let mid = self.filter(s, Mid);
-        map(|i| {
+        for (i, value) in base.iter_mut().enumerate() {
             let lower = tilt[i] * low[i];
-            (base[i] + reliable[i] * (0.27 * ext[i] - 0.16 * lower)
+            *value = (*value + reliable[i] * (0.27 * ext[i] - 0.16 * lower)
                 + edge[i] * 0.22 * (0.45 * mid[i] + 0.92 * low[i])
-                - 0.47 * tail[i] * (1.0 - edge[i]) * (lower + 0.42 * mid[i])).round_ties_even()
-        })
+                - 0.47 * tail[i] * (1.0 - edge[i]) * (lower + 0.42 * mid[i])).round_ties_even();
+        }
+        base
     }
 
     /// Execute exactly the normal block path with worker-local counters.
@@ -389,19 +451,30 @@ impl GhostRemove {
         use Filter::*;
         anyhow::ensure!(out.len() <= PAYLOAD && input.len() == out.len() + 2 * HALO,
             "invalid RF ghost removal block size");
-        let mut x = vec![0.0; N];
+        let mut x = Signal::acquire();
+        x[input.len()..].fill(0.0);
         for (v, &sample) in x.iter_mut().zip(input) {
             *v = sample * 32768.0;
         }
         measure(|t| &mut t.h, || self.correct_rising_edges(&mut x));
-        let z = measure(|t| &mut t.z, || self.condition(&x));
+        let z = measure(|t| &mut t.z, || self.condition(x));
         measure(|t| &mut t.t, || {
             let s = self.spectrum(&z);
             let freq = self.fm(&s);
             let pulse = map_from_sync(&freq);
-            let correction = self.compensate(&s, &freq);
+            let mut correction = self.compensate(&s, &freq);
             let projected = self.filter(&s, Project);
-            let restored = self.filter(&self.spectrum(&correction), Inverse);
+            // The projected signal was the last consumer of s. Reuse its
+            // storage, and let RealFFT destroy the spent correction signal.
+            let mut bins = s;
+            FFT_WORK.with(|work| {
+                let mut work = work.borrow_mut();
+                work.scratch.resize(self.forward.get_scratch_len(), Complex32::default());
+                measure(|t| &mut t.fft, || {
+                    self.forward.process_with_scratch(&mut correction, &mut bins, &mut work.scratch).unwrap();
+                });
+            });
+            let restored = self.filter(&bins, Inverse);
             for (j, dst) in out.iter_mut().enumerate() {
                 let i = HALO + j;
                 let value = (z[i] + (1.0 - pulse[i]) * (restored[i] - projected[i])).round_ties_even();
@@ -419,7 +492,7 @@ fn map_from_sync(freq: &[f32]) -> Signal {
     // Dense binary sync mask: track distance from the last hit in the
     // window [i - 485, i + 224], including history before output zero.
     let mut age = 710;
-    let mut mask = vec![0.0; N];
+    let mut mask = Signal::zeroed();
     for j in 0..N + 709 {
         age = if carrier[at(j, -485)] < 3.82 { 0 } else { age + 1 };
         if j >= 709 && age < 710 {
@@ -436,7 +509,7 @@ mod tests {
     use std::collections::VecDeque;
 
     // Monotone queue keeps even the 710-sample sync window linear in block size.
-    fn peak(x: &[f32], width: usize) -> Signal {
+    fn peak(x: &[f32], width: usize) -> Vec<f32> {
         let mut q: VecDeque<(usize, f32)> = VecDeque::with_capacity(width);
         let mut out = Vec::with_capacity(N);
         for j in 0..N + width - 1 {
@@ -458,6 +531,31 @@ mod tests {
     fn reference_gate(x: &[f32], width: usize, delay: isize, smooth: usize) -> Signal {
         let m = peak(x, width);
         mean(&map(|i| m[at(i, -delay)]), smooth)
+    }
+
+    #[test]
+    fn rolling_means_keep_scalar_order() {
+        let x = map(|i| {
+            let sign = if i % 7 == 0 { -1.0 } else { 1.0 };
+            sign * ((i * 919) % 1031) as f32 * 2.0_f32.powi((i % 53) as i32 - 24)
+        });
+        for width in [7, 8, 9, 10, 13, 15, 19, 20, 39, 90, 140] {
+            let expected = scalar_mean(&x, width);
+            let actual = mean(&x, width);
+            for (i, (&a, &b)) in actual.iter().zip(expected.iter()).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "width {width}, sample {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn partial_tail_after_nonzero_block_is_clean() {
+        let filter = GhostRemove::default();
+        let data = map(|i| (i as f32 * 0.63).sin() * 0.13);
+        filter.process(&data, &mut vec![0.0; PAYLOAD]).unwrap();
+        let mut tail = [1.0; 41];
+        filter.process(&vec![0.0; 2 * HALO + 41], &mut tail).unwrap();
+        assert_eq!(tail, [0.0; 41]);
     }
 
     #[test]
@@ -499,14 +597,14 @@ mod tests {
         for period in [101, 59] {
             let input = map(|i| (i % period) as f32 - 24.0);
             let mut bins = filter.forward.make_output_vec();
-            filter.forward.process(&mut input.clone(), &mut bins).unwrap();
+            filter.forward.process(&mut input.to_vec(), &mut bins).unwrap();
             assert_eq!(filter.spectrum(&input), bins);
             for k in [Filter::Rf, Filter::RfQ, Filter::Echo, Filter::Inverse] {
                 let mut product: Spectrum = bins.iter().zip(&filter.kernels[k as usize])
                     .map(|(&v, &h)| v * h).collect();
                 let mut output = filter.inverse.make_output_vec();
                 filter.inverse.process(&mut product, &mut output).unwrap();
-                assert_eq!(filter.filter(&bins, k), output);
+                assert_eq!(&filter.filter(&bins, k)[..], output.as_slice());
             }
         }
     }
