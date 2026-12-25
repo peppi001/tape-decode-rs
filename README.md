@@ -128,13 +128,17 @@ tape-decode decode --profile PAL_VHS --frequency 40 --input-format flac \
   --metadata-out trial.tbc.json capture.flac
 ```
 
-The filter processes the shared RF stream before FM demodulation, with both corrections enabled together.
-It first applies adaptive phase correction at dark-to-light transitions (H),
-then runs the original falling-edge treatment (T), including RF conditioning,
-smooth passband shaping, adaptive sideband balance and
-sync protection. Both luma and chroma receive the processed RF. It needs no
-external scripts or intermediate files. It does extra work and can soften
-detail. Use the original capture, without a separate H or T preprocessing pass.
+The switch applies H, S5 and T to the shared RF stream before FM demodulation.
+H corrects rising-edge overshoot. S5 estimates a phase correction from local
+carrier frequency, amplitude and nearby PAL lines, with a second pass for
+narrow bright contours. T then applies RF conditioning, adaptive sideband
+balance and sync protection. Both luma and chroma receive the result.
+
+S5 uses fixed coefficients fitted to one PAL VHS recording. It can soften
+real detail or overcorrect bright edges on other material. Compare moving
+edges and fine highlights before committing to a full decode. The models are
+built into the decoder. No Python, external model file or extra option is
+needed. Use the original capture without a separate preprocessing pass.
 The experimental path rounds internally to the same signed 16-bit grid as
 the test captures and reports output overflow instead of silently clipping.
 Other restoration switches remain independent.
@@ -146,7 +150,7 @@ For a performance trace, prefix the same decode command with
 Read-ahead can put these counts ahead of the writer. For seekable files the next input read
 overlaps filtering. Use pipeline wall for combined elapsed time, since
 input and parallel wall can overlap. Decoder wait sums time blocked on RF data across MT
-workers, while reader idle measures waits for demand. H, Z and T sum worker
+workers, while reader idle measures waits for demand. H (including S5), Z and T sum worker
 times. FFT, IFFT and FM (including atan2) are already included in those stages.
 
 On x86-64, ghost removal automatically tests AVX2/FMA against the host

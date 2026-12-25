@@ -2,6 +2,8 @@
 //! Overlap-save discards the support of the cascaded FIRs, detectors and
 //! sync mask. No filter state is shared between workers or recordings.
 mod taps;
+mod s5;
+mod s5_model;
 
 use num_complex::Complex32;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
@@ -10,8 +12,12 @@ use std::time::{Duration, Instant};
 use std::sync::Arc;
 
 const N: usize = 32768;
-pub const HALO: usize = 2048;
-pub const PAYLOAD: usize = N - 2 * HALO;
+const T_HALO: usize = 2048;
+const T_PAYLOAD: usize = N - 2 * T_HALO;
+// Two T blocks per task. S5 looks three lines out for confidence, then
+// up to two more lines for gap repair. Leave room for FIR and T support.
+pub const HALO: usize = 19_456;
+pub const PAYLOAD: usize = 2 * T_PAYLOAD;
 
 // Signals are one full RF block. Keep a bounded free list per worker.
 // Buffers are always initialized, but callers must overwrite every entry
@@ -347,7 +353,7 @@ impl Workspace {
 impl GhostRemove {
     // H operates on the original RF before the existing T pipeline. Detect
     // overshoot only when the carrier settles on a brighter plateau.
-    fn correct_rising_edges(&self, x: &mut [f32], fft: &mut Workspace) {
+    fn correct_rising_edges(&self, x: &mut [f32], fft: &mut Workspace) -> (Signal, Signal, Signal) {
         fft.forward(self, x);
         let re = fft.filter(self, Filter::Rf);
         let im = fft.last_filter(self, Filter::RfQ);
@@ -372,7 +378,7 @@ impl GhostRemove {
                 }
             }
         }
-        drop((slope, f, before, after));
+        drop((slope, before, after));
         for (i, v) in x.iter_mut().enumerate() {
             if phase[i] != 0.0 {
                 let (sin, cos) = phase[i].sin_cos();
@@ -381,6 +387,7 @@ impl GhostRemove {
             }
             *v = v.round_ties_even();
         }
+        (re, im, f)
     }
 
     // Reproduce the Z reference, including its s16 intermediate rounding.
@@ -470,38 +477,43 @@ impl GhostRemove {
     /// Input is normalized RF with HALO samples on each side of the output.
     /// At EOF a short final block is padded internally. No sample is inserted.
     pub fn process(&self, input: &[f32], out: &mut [f32]) -> anyhow::Result<()> {
-        use Filter::*;
         anyhow::ensure!(out.len() <= PAYLOAD && input.len() == out.len() + 2 * HALO,
             "invalid RF ghost removal block size");
-        let mut x = Signal::acquire();
-        x[input.len()..].fill(0.0);
-        for (v, &sample) in x.iter_mut().zip(input) {
-            *v = sample * 32768.0;
-        }
         FFT_WORK.with(|cell| {
             let mut work = cell.borrow_mut();
-            let fft = &mut *work;
-            fft.prepare(self);
-            measure(|t| &mut t.h, || self.correct_rising_edges(&mut x, fft));
-            let z = measure(|t| &mut t.z, || self.condition(x, fft));
-            measure(|t| &mut t.t, || {
-                fft.forward(self, &z);
-                let freq = fft.fm(self);
-                let pulse = map_from_sync(&freq);
-                let mut correction = self.compensate(fft, &freq);
-                let projected = fft.last_filter(self, Project);
-                // The correction is no longer needed in the time domain.
-                Workspace::transform(self, &mut correction, &mut fft.bins, &mut fft.scratch);
-                let restored = fft.last_filter(self, Inverse);
-                for (j, dst) in out.iter_mut().enumerate() {
-                    let i = HALO + j;
-                    let value = (z[i] + (1.0 - pulse[i]) * (restored[i] - projected[i])).round_ties_even();
-                    anyhow::ensure!(value.is_finite() && (-32768.0..=32767.0).contains(&value),
-                        "--ghost-remove: RF overflow or non-finite sample; reduce input level");
-                    *dst = value / 32768.0;
-                }
-                Ok(())
-            })
+            work.prepare(self);
+            let rf = measure(|t| &mut t.h, || s5::preprocess(self, input, &mut work));
+            for (index, dst) in out.chunks_mut(T_PAYLOAD).enumerate() {
+                let start = HALO - T_HALO + index * T_PAYLOAD;
+                let len = dst.len() + 2 * T_HALO;
+                let mut x = Signal::zeroed();
+                x[..len].copy_from_slice(&rf[start..start+len]);
+                self.finish_block(x, dst, &mut work)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn finish_block(&self, x: Signal, out: &mut [f32], fft: &mut Workspace) -> anyhow::Result<()> {
+        use Filter::*;
+        let z = measure(|t| &mut t.z, || self.condition(x, fft));
+        measure(|t| &mut t.t, || {
+            fft.forward(self, &z);
+            let freq = fft.fm(self);
+            let pulse = map_from_sync(&freq);
+            let mut correction = self.compensate(fft, &freq);
+            let projected = fft.last_filter(self, Project);
+            // The correction is no longer needed in the time domain.
+            Workspace::transform(self, &mut correction, &mut fft.bins, &mut fft.scratch);
+            let restored = fft.last_filter(self, Inverse);
+            for (j, dst) in out.iter_mut().enumerate() {
+                let i = T_HALO + j;
+                let value = (z[i] + (1.0 - pulse[i]) * (restored[i] - projected[i])).round_ties_even();
+                anyhow::ensure!(value.is_finite() && (-32768.0..=32767.0).contains(&value),
+                    "--ghost-remove: RF overflow or non-finite sample; reduce input level");
+                *dst = value / 32768.0;
+            }
+            Ok(())
         })
     }
 }
@@ -570,7 +582,7 @@ mod tests {
     #[test]
     fn partial_tail_after_nonzero_block_is_clean() {
         let filter = GhostRemove::default();
-        let data = map(|i| (i as f32 * 0.63).sin() * 0.13);
+        let data: Vec<_> = (0..PAYLOAD+2*HALO).map(|i| (i as f32 * 0.63).sin() * 0.13).collect();
         filter.process(&data, &mut vec![0.0; PAYLOAD]).unwrap();
         let mut tail = [1.0; 41];
         filter.process(&vec![0.0; 2 * HALO + 41], &mut tail).unwrap();
@@ -598,7 +610,7 @@ mod tests {
     #[test]
     fn profiling_preserves_samples_and_resets_after_errors() {
         let filter = GhostRemove::default();
-        let input = map(|i| (i as f32 * 0.67).sin() * 0.1);
+        let input: Vec<_> = (0..PAYLOAD+2*HALO).map(|i| (i as f32 * 0.67).sin() * 0.1).collect();
         let mut plain = vec![0.0; PAYLOAD];
         let mut timed = plain.clone();
         filter.process(&input, &mut plain).unwrap();
@@ -713,10 +725,16 @@ mod tests {
             800, -3240, -5954, -6318, -4508, -804, 3180, 6000,
             6623, 4551, 967, -3041, -5937, -6591, -4961, -1188,
         ];
-        let mut out = vec![0.0; PAYLOAD];
-        GhostRemove::default().process(&input, &mut out).unwrap();
+        // This fixture covers the original H/T stages independently of S5.
+        let mut out = vec![0.0; T_PAYLOAD];
+        let plan = GhostRemove::default();
+        let mut fft = Workspace::default();
+        fft.prepare(&plan);
+        let mut x = map(|i| input[i] * 32768.0);
+        plan.correct_rising_edges(&mut x, &mut fft);
+        plan.finish_block(x, &mut out, &mut fft).unwrap();
         for (i, v) in expected.iter().enumerate() {
-            let error = out[4160 - HALO + i] * 32768.0 - f32::from(*v);
+            let error = out[4160 - T_HALO + i] * 32768.0 - f32::from(*v);
             assert!(error.abs() <= 3.0, "sample {i}, error {error}");
         }
     }
