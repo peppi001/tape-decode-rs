@@ -143,8 +143,9 @@ For a performance trace, prefix the same decode command with
 `RUST_LOG=info,ghost_remove=debug` on Linux. With no RUST_LOG override,
 `decode --debug` also enables these counters. Reports are cumulative every
 400 million filtered samples (500 PAL field equivalents) and at shutdown.
-Read-ahead can put these counts ahead of the writer. Input and parallel wall
-times are elapsed times. Decoder wait sums time blocked on RF data across MT
+Read-ahead can put these counts ahead of the writer. For seekable files the next input read
+overlaps filtering. Use pipeline wall for combined elapsed time, since
+input and parallel wall can overlap. Decoder wait sums time blocked on RF data across MT
 workers, while reader idle measures waits for demand. H, Z and T sum worker
 times. FFT, IFFT and FM (including atan2) are already included in those stages.
 
