@@ -1238,6 +1238,12 @@ mod restoration_cli_tests {
         assert!(!ch.active()&&!y.active());
     }
     #[test]
+    fn ghost_remove_is_opt_in_and_replaces_the_old_switch() {
+        assert!(!parse(&[]).unwrap().ghost_remove);
+        assert!(parse(&["--ghost-remove"]).unwrap().ghost_remove);
+        assert!(parse(&["--rf-sideband-t"]).is_err());
+    }
+    #[test]
     fn defaults_and_overrides_match_gui() {
         let a=parse(&["--luma-fir-eq","--crosshatch","pal-extreme","--chroma-alignment","--luma-deringing"]).unwrap();
         assert_eq!((a.fir_delay,a.fir_even,a.fir_odd),(0.260,-10.0,10.0));
