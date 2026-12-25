@@ -251,6 +251,7 @@ fn events(freq: &[f32], threshold: f32, scale: f32, rebound: Option<(f32, f32)>)
 struct Workspace {
     input: Vec<f32>,
     bins: Spectrum,
+    product: Spectrum,
     scratch: Spectrum,
 }
 
@@ -288,47 +289,68 @@ impl Default for GhostRemove {
     }
 }
 
+// A block stays on one worker. Reserve all storage once before the five
+// forward transforms, including the larger of the two scratch requirements.
+impl Workspace {
+    fn prepare(&mut self, plan: &GhostRemove) {
+        let scratch = plan.forward.get_scratch_len().max(plan.inverse.get_scratch_len());
+        self.input.resize(N, 0.0);
+        self.bins.resize(N / 2 + 1, Complex32::default());
+        self.product.resize(N / 2 + 1, Complex32::default());
+        self.scratch.resize(scratch, Complex32::default());
+    }
+
+    fn forward(&mut self, plan: &GhostRemove, x: &[f32]) {
+        self.input.copy_from_slice(x);
+        Self::transform(plan, &mut self.input, &mut self.bins, &mut self.scratch);
+    }
+
+    fn transform(plan: &GhostRemove, x: &mut [f32], bins: &mut [Complex32], scratch: &mut [Complex32]) {
+        measure(|t| &mut t.fft, || {
+            plan.forward.process_with_scratch(x, bins, scratch).unwrap();
+        });
+    }
+
+    fn inverse(plan: &GhostRemove, bins: &mut [Complex32], scratch: &mut [Complex32]) -> Signal {
+        let mut out = Signal::acquire();
+        measure(|t| &mut t.ifft, || {
+            plan.inverse.process_with_scratch(bins, &mut out, scratch).unwrap();
+        });
+        out
+    }
+
+    // Preserve the forward spectrum while more filters still need it.
+    fn filter(&mut self, plan: &GhostRemove, k: Filter) -> Signal {
+        let kernel = &plan.kernels[k as usize];
+        for ((dst, &x), &h) in self.product.iter_mut().zip(&self.bins).zip(kernel) {
+            *dst = x * h;
+        }
+        Self::inverse(plan, &mut self.product, &mut self.scratch)
+    }
+
+    // Only the last filter of each stage may consume the spectrum.
+    // The following forward transform overwrites every bin.
+    fn last_filter(&mut self, plan: &GhostRemove, k: Filter) -> Signal {
+        for (x, &h) in self.bins.iter_mut().zip(&plan.kernels[k as usize]) {
+            *x = *x * h;
+        }
+        Self::inverse(plan, &mut self.bins, &mut self.scratch)
+    }
+
+    fn fm(&mut self, plan: &GhostRemove) -> Signal {
+        let re = self.filter(plan, Filter::Rf);
+        let im = self.filter(plan, Filter::RfQ);
+        frequency(&re, &im)
+    }
+}
+
 impl GhostRemove {
-    fn spectrum(&self, x: &[f32]) -> Spectrum {
-        FFT_WORK.with(|work| {
-            let mut work = work.borrow_mut();
-            let Workspace { input, scratch, .. } = &mut *work;
-            input.clear();
-            input.extend_from_slice(x);
-            scratch.resize(self.forward.get_scratch_len(), Complex32::default());
-            let mut bins = self.forward.make_output_vec();
-            measure(|t| &mut t.fft, || {
-                self.forward.process_with_scratch(input, &mut bins, scratch).unwrap();
-            });
-            bins
-        })
-    }
-
-    fn filter(&self, s: &[Complex32], k: Filter) -> Signal {
-        FFT_WORK.with(|work| {
-            let mut work = work.borrow_mut();
-            let Workspace { bins, scratch, .. } = &mut *work;
-            bins.clear();
-            bins.extend(s.iter().zip(&self.kernels[k as usize]).map(|(&v, &h)| v * h));
-            scratch.resize(self.inverse.get_scratch_len(), Complex32::default());
-            let mut out = Signal::acquire();
-            measure(|t| &mut t.ifft, || {
-                self.inverse.process_with_scratch(bins, &mut out, scratch).unwrap();
-            });
-            out
-        })
-    }
-
-    fn fm(&self, s: &[Complex32]) -> Signal {
-        frequency(&self.filter(s, Filter::Rf), &self.filter(s, Filter::RfQ))
-    }
-
     // H operates on the original RF before the existing T pipeline. Detect
     // overshoot only when the carrier settles on a brighter plateau.
-    fn correct_rising_edges(&self, x: &mut [f32]) {
-        let bins = self.spectrum(x);
-        let re = self.filter(&bins, Filter::Rf);
-        let im = self.filter(&bins, Filter::RfQ);
+    fn correct_rising_edges(&self, x: &mut [f32], fft: &mut Workspace) {
+        fft.forward(self, x);
+        let re = fft.filter(self, Filter::Rf);
+        let im = fft.last_filter(self, Filter::RfQ);
         let f = mean(&frequency(&re, &im), 8);
         let slope = map(|i| f[at(i, 6)] - f[at(i, -6)]);
         let before = mean(&f, 20);
@@ -362,16 +384,16 @@ impl GhostRemove {
     }
 
     // Reproduce the Z reference, including its s16 intermediate rounding.
-    fn condition(&self, mut x: Signal) -> Signal {
+    fn condition(&self, mut x: Signal, fft: &mut Workspace) -> Signal {
         use Filter::*;
-        let s = self.spectrum(&x);
-        let area = gate(&events(&self.fm(&s), 0.38, 2.0, Some((0.02, 5.0))), 125, 16, 39);
+        fft.forward(self, &x);
+        let area = gate(&events(&fft.fm(self), 0.38, 2.0, Some((0.02, 5.0))), 125, 16, 39);
         // H already rounded x. An empty mask makes this whole stage identity.
         if area.iter().all(|&v| v == 0.0) {
             return x;
         }
-        let re = self.filter(&s, Eq);
-        let im = self.filter(&s, EqQ);
+        let re = fft.filter(self, Eq);
+        let im = fft.last_filter(self, EqQ);
         let f = mean(&frequency(&re, &im), 7);
         let delta = map(|i| (f[at(i,-6)] - f[at(i,6)] - 0.16).clamp(0.0, 1.8));
         drop(f);
@@ -384,12 +406,12 @@ impl GhostRemove {
                 + 0.06 * re[at(i,10)] - 0.03 * re[at(i,-18)]
                 + (cos - 1.0) * re[i] - sin * im[i]).round_ties_even()
         });
-        drop((re, im, g, s));
-        let s = self.spectrum(&a);
-        let imp = events(&self.fm(&s), 0.65, 1.75, None);
+        drop((re, im, g));
+        fft.forward(self, &a);
+        let imp = events(&fft.fm(self), 0.65, 1.75, None);
         let edge = gate(&imp, 22, 3, 8);
         let tail = gate(&imp, 57, 45, 10);
-        let band = self.filter(&s, Echo);
+        let band = fft.last_filter(self, Echo);
         for (i, value) in x.iter_mut().enumerate() {
             let mix = edge[i] * 0.09 - tail[i] * (1.0 - edge[i]) * 1.09;
             *value = (*value + area[i] * (a[i] - *value + mix * band[i])).round_ties_even();
@@ -397,17 +419,17 @@ impl GhostRemove {
         x
     }
 
-    fn compensate(&self, s: &[Complex32], freq: &[f32]) -> Signal {
+    fn compensate(&self, fft: &mut Workspace, freq: &[f32]) -> Signal {
         use Filter::*;
         let power = |v: &[f32]| {
             let mut p = mean(&map(|i| v[i] * v[i]), 39);
             p.iter_mut().for_each(|v| *v = v.max(1.0));
             p
         };
-        let low = self.filter(s, Low);
+        let low = fft.filter(self, Low);
         let pl = power(&low);
-        let pu = power(&self.filter(s, Upper));
-        let pn = power(&self.filter(s, Noise));
+        let pu = power(&fft.filter(self, Upper));
+        let pn = power(&fft.filter(self, Noise));
         let reliable = mean(&map(|i| {
             unit((pu[i] - 1.6 * pn[i]) / (pu[i] + 2.0 * pn[i]))
                 * unit((pl[i] - pn[i]) / (pl[i] + pn[i]))
@@ -418,9 +440,9 @@ impl GhostRemove {
         let edge = gate(&event, 27, 3, 8);
         let tail = gate(&event, 49, 42, 9);
         drop(event);
-        let mut base = self.filter(s, Base);
-        let ext = self.filter(s, Ext);
-        let mid = self.filter(s, Mid);
+        let mut base = fft.filter(self, Base);
+        let ext = fft.filter(self, Ext);
+        let mid = fft.filter(self, Mid);
         for (i, value) in base.iter_mut().enumerate() {
             let lower = tilt[i] * low[i];
             *value = (*value + reliable[i] * (0.27 * ext[i] - 0.16 * lower)
@@ -456,33 +478,30 @@ impl GhostRemove {
         for (v, &sample) in x.iter_mut().zip(input) {
             *v = sample * 32768.0;
         }
-        measure(|t| &mut t.h, || self.correct_rising_edges(&mut x));
-        let z = measure(|t| &mut t.z, || self.condition(x));
-        measure(|t| &mut t.t, || {
-            let s = self.spectrum(&z);
-            let freq = self.fm(&s);
-            let pulse = map_from_sync(&freq);
-            let mut correction = self.compensate(&s, &freq);
-            let projected = self.filter(&s, Project);
-            // The projected signal was the last consumer of s. Reuse its
-            // storage, and let RealFFT destroy the spent correction signal.
-            let mut bins = s;
-            FFT_WORK.with(|work| {
-                let mut work = work.borrow_mut();
-                work.scratch.resize(self.forward.get_scratch_len(), Complex32::default());
-                measure(|t| &mut t.fft, || {
-                    self.forward.process_with_scratch(&mut correction, &mut bins, &mut work.scratch).unwrap();
-                });
-            });
-            let restored = self.filter(&bins, Inverse);
-            for (j, dst) in out.iter_mut().enumerate() {
-                let i = HALO + j;
-                let value = (z[i] + (1.0 - pulse[i]) * (restored[i] - projected[i])).round_ties_even();
-                anyhow::ensure!(value.is_finite() && (-32768.0..=32767.0).contains(&value),
-                    "--ghost-remove: RF overflow or non-finite sample; reduce input level");
-                *dst = value / 32768.0;
-            }
-            Ok(())
+        FFT_WORK.with(|cell| {
+            let mut work = cell.borrow_mut();
+            let fft = &mut *work;
+            fft.prepare(self);
+            measure(|t| &mut t.h, || self.correct_rising_edges(&mut x, fft));
+            let z = measure(|t| &mut t.z, || self.condition(x, fft));
+            measure(|t| &mut t.t, || {
+                fft.forward(self, &z);
+                let freq = fft.fm(self);
+                let pulse = map_from_sync(&freq);
+                let mut correction = self.compensate(fft, &freq);
+                let projected = fft.last_filter(self, Project);
+                // The correction is no longer needed in the time domain.
+                Workspace::transform(self, &mut correction, &mut fft.bins, &mut fft.scratch);
+                let restored = fft.last_filter(self, Inverse);
+                for (j, dst) in out.iter_mut().enumerate() {
+                    let i = HALO + j;
+                    let value = (z[i] + (1.0 - pulse[i]) * (restored[i] - projected[i])).round_ties_even();
+                    anyhow::ensure!(value.is_finite() && (-32768.0..=32767.0).contains(&value),
+                        "--ghost-remove: RF overflow or non-finite sample; reduce input level");
+                    *dst = value / 32768.0;
+                }
+                Ok(())
+            })
         })
     }
 }
@@ -594,17 +613,27 @@ mod tests {
     #[test]
     fn reused_fft_buffers_match_fresh_transforms() {
         let filter = GhostRemove::default();
+        let mut fft = Workspace::default();
+        fft.prepare(&filter);
         for period in [101, 59] {
             let input = map(|i| (i % period) as f32 - 24.0);
             let mut bins = filter.forward.make_output_vec();
             filter.forward.process(&mut input.to_vec(), &mut bins).unwrap();
-            assert_eq!(filter.spectrum(&input), bins);
-            for k in [Filter::Rf, Filter::RfQ, Filter::Echo, Filter::Inverse] {
+            use Filter::*;
+            for k in [Rf, RfQ, Eq, EqQ, Echo, Base, Low, Upper, Ext, Noise, Mid, Inverse, Project] {
+                fft.forward(&filter, &input);
+                assert_eq!(fft.bins, bins);
                 let mut product: Spectrum = bins.iter().zip(&filter.kernels[k as usize])
                     .map(|(&v, &h)| v * h).collect();
                 let mut output = filter.inverse.make_output_vec();
                 filter.inverse.process(&mut product, &mut output).unwrap();
-                assert_eq!(&filter.filter(&bins, k)[..], output.as_slice());
+                let shared = fft.filter(&filter, k);
+                assert_eq!(fft.bins, bins);
+                let last = fft.last_filter(&filter, k);
+                for i in 0..N {
+                    assert_eq!(shared[i].to_bits(), output[i].to_bits());
+                    assert_eq!(last[i].to_bits(), output[i].to_bits());
+                }
             }
         }
     }
@@ -639,7 +668,10 @@ mod tests {
             }) % 400;
             (6500.0 * (phase as f64 * std::f64::consts::TAU / 400.0).sin()).round() as f32
         });
-        GhostRemove::default().correct_rising_edges(&mut input);
+        let filter = GhostRemove::default();
+        let mut fft = Workspace::default();
+        fft.prepare(&filter);
+        filter.correct_rising_edges(&mut input, &mut fft);
         let expected: [i16; 32] = [
             5914, 3272, -583, -4233, -6319, -6049, -3543, 210,
             4953, 6455, 3929, -863, -5058, -6426, -4297, 307,
