@@ -7,15 +7,26 @@ use std::sync::OnceLock;
 
 const LEFT: usize = 35;
 const RIGHT: usize = 145;
-const WIDTH: usize = LEFT + RIGHT + 1;
+pub(super) const WIDTH: usize = LEFT + RIGHT + 1;
 
 pub(super) struct Edge {
-    pos: usize,
-    gain: f32,
-    original: [f32; 39],
+    pub(super) pos: usize,
+    pub(super) gain: f32,
+    pub(super) original: [f32; 39],
 }
 
-pub(super) fn detect(f: &[f32]) -> Vec<Edge> {
+#[derive(Default)]
+pub(super) struct Edges {
+    first: Vec<Edge>,
+    second: Vec<Edge>,
+}
+
+pub(super) fn detect(f: &[f32]) -> Edges {
+    let second = super::m2::detect(f);
+    Edges { first: detect_m1(f), second }
+}
+
+fn detect_m1(f: &[f32]) -> Vec<Edge> {
     let mut mask = vec![0.0; f.len()];
     let mut peaks = Vec::new();
     for i in 151..f.len().saturating_sub(150) {
@@ -56,6 +67,18 @@ fn basis() -> &'static [[f32; 16]; WIDTH] {
 }
 
 fn predict(edge: &Edge, i: usize, re: &[f32], im: &[f32], fm: &[f32]) -> [f32; WIDTH] {
+    let features = features(edge, i, re, im, fm);
+    let mut c = WEIGHTS[0];
+    for (j, value) in features.iter().enumerate() {
+        let x = ((*value - MU[j]) / SD[j]).clamp(-3.0, 3.0);
+        for (v, &w) in c.iter_mut().zip(&WEIGHTS[j + 1]) {
+            *v += x * w;
+        }
+    }
+    pulse(c, edge.gain, 1.3)
+}
+
+pub(super) fn features(edge: &Edge, i: usize, re: &[f32], im: &[f32], fm: &[f32]) -> [f32; 156] {
     let mut features = [0.0; 156];
     features[..39].copy_from_slice(&edge.original);
     for j in 0..39 {
@@ -65,44 +88,58 @@ fn predict(edge: &Edge, i: usize, re: &[f32], im: &[f32], fm: &[f32]) -> [f32; W
         features[78 + j] = (1.0 + power / 6.0).ln();
         features[117 + j] = fm[p];
     }
-    let mut c = WEIGHTS[0];
-    for (j, value) in features.iter().enumerate() {
-        let x = ((*value - MU[j]) / SD[j]).clamp(-3.0, 3.0);
-        for (v, &w) in c.iter_mut().zip(&WEIGHTS[j + 1]) {
-            *v += x * w;
-        }
-    }
+    features
+}
+
+pub(super) fn pulse(c: [f32; 16], gain: f32, limit: f32) -> [f32; WIDTH] {
     let mut pulse = [0.0; WIDTH];
     let mut peak = 0.0_f32;
     for (v, row) in pulse.iter_mut().zip(basis()) {
         *v = row.iter().zip(&c).map(|(a, b)| a*b).sum::<f32>();
         peak = peak.max(v.abs());
     }
-    let scale = edge.gain * (1.3 / (peak + 0.0001)).min(1.0);
+    let scale = gain * (limit / (peak + 0.0001)).min(1.0);
     pulse.iter_mut().for_each(|v| *v *= scale);
     pulse
 }
 
 pub(super) fn apply(plan: &GhostRemove, fft: &mut Workspace, rf: &mut Signal,
-                    edges: &[Edge], start: usize, len: usize) {
-    // Include events centered outside the payload whose tails reach it.
-    let first = start + T_HALO;
-    let lo = edges.partition_point(|e| e.pos + RIGHT < first);
-    let hi = edges.partition_point(|e| e.pos < first + len + LEFT);
-    if lo == hi { return; }
+                    edges: &Edges, start: usize, len: usize) {
+    // M2 reads the frozen M1 result. Its earliest contributing pulse starts
+    // 145 samples before the payload, with 21 feature and 96 FIR samples beyond it.
+    const PAD: usize = 288;
+    let payload = T_HALO..T_HALO + len;
+    let second = intersect(&edges.second, start, payload.clone());
+    let pad = if second.is_empty() { 0 } else { PAD };
+    let extended = payload.start - pad..payload.end + pad;
+    let first = intersect(&edges.first, start, extended.clone());
+    run(plan, fft, rf, first, start, extended, predict);
+    run(plan, fft, rf, second, start, payload, super::m2::predict);
+}
+
+fn intersect(edges: &[Edge], start: usize, span: std::ops::Range<usize>) -> &[Edge] {
+    let lo = edges.partition_point(|e| e.pos + RIGHT < start + span.start);
+    let hi = edges.partition_point(|e| e.pos < start + span.end + LEFT);
+    &edges[lo..hi]
+}
+
+fn run(plan: &GhostRemove, fft: &mut Workspace, rf: &mut Signal, edges: &[Edge],
+       start: usize, span: std::ops::Range<usize>,
+       estimate: impl Fn(&Edge, usize, &[f32], &[f32], &[f32]) -> [f32; WIDTH]) {
+    if edges.is_empty() { return; }
     fft.forward(plan, rf);
     let re = fft.filter(plan, Filter::Rf);
     let im = fft.last_filter(plan, Filter::RfQ);
     let fm = frequency(&re, &im);
     let mut phase = Signal::zeroed();
-    for edge in &edges[lo..hi] {
+    for edge in edges {
         let i = edge.pos - start;
-        let pulse = predict(edge, i, &re, &im, &fm);
+        let pulse = estimate(edge, i, &re, &im, &fm);
         for (v, delta) in phase[i-LEFT..=i+RIGHT].iter_mut().zip(pulse) {
             *v += delta;
         }
     }
-    for i in T_HALO..T_HALO + len {
+    for i in span {
         if phase[i] != 0.0 {
             let (sin, cos) = phase[i].sin_cos();
             rf[i] = (rf[i] + (cos-1.0)*re[i] - sin*im[i]).round_ties_even()
@@ -121,15 +158,15 @@ mod tests {
         let center = 12000;
         f[center - 6] = 3.8;
         f[center + 6] = 6.0;
-        assert!(detect(&f).is_empty());
+        assert!(detect_m1(&f).is_empty());
         for pos in [center - 2560, center + 2560] {
             f[pos - 6] = 3.8;
             f[pos + 6] = 6.0;
         }
-        let edges = detect(&f);
+        let edges = detect_m1(&f);
         assert!(edges.iter().any(|e| e.pos == center));
         f[center + 18..center + 70].fill(4.2);
-        assert!(detect(&f).iter().all(|e| e.pos != center));
+        assert!(detect_m1(&f).iter().all(|e| e.pos != center));
     }
 
     #[test]

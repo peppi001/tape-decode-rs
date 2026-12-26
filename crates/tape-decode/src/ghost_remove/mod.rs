@@ -6,6 +6,8 @@ mod s5;
 mod s5_model;
 mod m1;
 mod m1_model;
+mod m2;
+mod m2_model;
 
 use num_complex::Complex32;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
@@ -498,7 +500,7 @@ impl GhostRemove {
     }
 
     fn finish_block(&self, x: Signal, out: &mut [f32], fft: &mut Workspace,
-                    edges: &[m1::Edge], start: usize) -> anyhow::Result<()> {
+                    edges: &m1::Edges, start: usize) -> anyhow::Result<()> {
         use Filter::*;
         let z = measure(|t| &mut t.z, || self.condition(x, fft));
         measure(|t| &mut t.t, || {
@@ -741,7 +743,7 @@ mod tests {
         fft.prepare(&plan);
         let mut x = map(|i| input[i] * 32768.0);
         plan.correct_rising_edges(&mut x, &mut fft);
-        plan.finish_block(x, &mut out, &mut fft, &[], 0).unwrap();
+        plan.finish_block(x, &mut out, &mut fft, &m1::Edges::default(), 0).unwrap();
         for (i, v) in expected.iter().enumerate() {
             let error = out[4160 - T_HALO + i] * 32768.0 - f32::from(*v);
             assert!(error.abs() <= 3.0, "sample {i}, error {error}");

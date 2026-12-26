@@ -1,0 +1,124 @@
+//! M2 predicts the residual rotation from original FM and post-M1 RF.
+//! The fit approximates iterative RF corrections without decoding pictures.
+use super::m1::{features, pulse, Edge, WIDTH};
+use super::m2_model::{CENT, MU, SD, W1, W2, W3};
+use super::s5::{avg, support};
+use super::unit;
+
+pub(super) fn detect(f: &[f32]) -> Vec<Edge> {
+    let mut mask = vec![0.0; f.len()];
+    let mut candidates = Vec::new();
+    for i in 151..f.len().saturating_sub(150) {
+        let low = f[i - 6];
+        let high = f[i + 6];
+        let slope = high - low;
+        if slope <= 0.95 || !(high > 4.95 || (low < 2.7 && high > 3.42))
+            || (i - 19..=i + 19).any(|j| f[j + 6] - f[j - 6] > slope)
+        {
+            continue;
+        }
+
+        // Separate sustained transitions from short highlights and sync.
+        // All carrier thresholds are in MHz at the original 40 MS/s rate.
+        let pre = avg(f, i - 44, 28);
+        let early = avg(f, i + 30, 22);
+        let post = avg(f, i + 55, 24);
+        let end = avg(f, i + 85, 28);
+        let drift = (post - end).abs();
+        let stable = unit((0.36 - drift) * 8.0) * unit((0.53 - (early - post).abs()) * 6.0);
+        let bright = unit((post - 4.33) * 6.0) * unit((end - 4.32) * 6.0);
+        let dark_start = unit((0.18 - (pre - 4.16).abs()) * 15.0);
+        let dip = unit((2.7 - low) * 2.0);
+        let dark = unit((post - 4.02) * 10.0) * unit((end - 4.02) * 10.0)
+            * dark_start * unit((high - 5.28) * 3.0 + dip) * unit((early - pre + 0.16) * 12.0);
+        let active = unit((pre - 3.85) * 8.0);
+        let normal = stable * bright.max(dark) * active * unit((4.83 - avg(f, i - 18, 20)) * 5.0);
+        // A brief carrier collapse can obscure the original rise. Keep the
+        // S5 guard intact and require a stable recovery on adjacent lines.
+        let recovery = dip * unit((pre - 3.94) * 10.0) * dark_start
+            * unit((post - 3.92) * 8.0) * unit((end - 3.98) * 8.0) * unit((0.32 - drift) * 6.0);
+        mask[i] = normal.max(recovery);
+        candidates.push((i, active * unit((post - 3.95) * 8.0)));
+    }
+    candidates.into_iter().filter_map(|(pos, fallback)| {
+        let hit = support(&mask, pos, 18, 3);
+        let gain = unit((hit - 0.16) * 4.5) * mask[pos].max(unit((hit - 0.53) * 4.0) * fallback);
+        (gain > 0.02).then(|| Edge {
+            pos, gain,
+            original: std::array::from_fn(|j| f[pos - 18 + j * 2]),
+        })
+    }).collect()
+}
+
+fn dense<const N: usize>(x: &[f32], weights: &[[f32; N]]) -> [f32; N] {
+    debug_assert_eq!(weights.len(), x.len() + 1);
+    let mut out = weights[x.len()];
+    for (&value, row) in x.iter().zip(weights) {
+        for (dst, &w) in out.iter_mut().zip(row) {
+            *dst += value * w;
+        }
+    }
+    out
+}
+
+fn estimate(x: [f32; 60]) -> ([f32; 16], f32) {
+    // Reject unfamiliar waveforms before clipping normalized features.
+    let distance = CENT.iter().map(|center| {
+        center.iter().zip(&x).map(|(a, b)| (a-b)*(a-b)).sum::<f32>() / 60.0
+    }).fold(f32::INFINITY, f32::min);
+    let trust = unit((3.5 - distance) * 0.72);
+    if trust == 0.0 { return ([0.0; 16], 0.0); }
+    let h = dense(&x.map(|v| v.clamp(-3.0, 3.0)), &W1).map(f32::tanh);
+    let h = dense(&h, &W2).map(f32::tanh);
+    (dense(&h, &W3), trust)
+}
+
+pub(super) fn predict(edge: &Edge, i: usize, re: &[f32], im: &[f32], fm: &[f32]) -> [f32; WIDTH] {
+    let raw = features(edge, i, re, im, fm);
+    // Original FM, smoothed FM, log power and instantaneous FM.
+    let x = std::array::from_fn(|j| {
+        let index = match j {
+            0..=19 => 2 * j,
+            20..=39 => 39 + 2 * (j - 20),
+            40..=49 => 78 + 4 * (j - 40),
+            _ => 117 + 2 * (j - 50),
+        };
+        (raw[index] - MU[j]) / SD[j]
+    });
+    let (c, trust) = estimate(x);
+    pulse(c, edge.gain * trust, 2.5)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calibration_and_outlier_rejection() {
+        let (c, trust) = estimate(CENT[0]);
+        assert_eq!(trust, 1.0);
+        let expected = [-0.246078, 0.051287, 1.161885, -0.224739, -0.020613, 0.447620,
+            -0.408153, 0.684502, -0.299492, 0.063712, 0.179093, -0.257634,
+            0.049311, 0.014809, -0.064182, 0.161182];
+        for (v, reference) in c.iter().zip(expected) {
+            assert!((*v - reference).abs() < 0.0001);
+        }
+        assert_eq!(estimate([10.0; 60]).1, 0.0);
+    }
+
+    #[test]
+    fn gate_requires_line_support_and_rejects_sync() {
+        let mut f = vec![4.7; 24000];
+        let center = 12000;
+        f[center - 6] = 3.9;
+        f[center + 6] = 6.0;
+        assert!(detect(&f).is_empty());
+        for pos in [center - 2560, center + 2560] {
+            f[pos - 6] = 3.9;
+            f[pos + 6] = 6.0;
+        }
+        assert!(detect(&f).iter().any(|e| e.pos == center));
+        f[center - 70..center - 12].fill(3.5);
+        assert!(detect(&f).iter().all(|e| e.pos != center));
+    }
+}
