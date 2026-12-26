@@ -43,7 +43,11 @@ pub(super) fn detect(f: &[f32]) -> Vec<Edge> {
         let thin = unit((pre - 4.55) * 6.0) * bright;
         let severe = unit((high - 5.72) * 3.8) * unit((early - 4.73) * 6.0);
         let ringing = unit((high - 5.76) * 4.0) * unit((4.38 - post) * 8.0);
-        let confidence = thin.max(severe).max(ringing).max(dip);
+        // Do not split a supported contour into alternating corrected
+        // and uncorrected lines when the instantaneous peak fluctuates.
+        let plateau = unit((post.min(end) - 4.55) * 7.0);
+        let step = unit((pre - 4.09) * 14.0) * unit((high - 5.35) * 3.0);
+        let confidence = thin.max(severe).max(ringing).max(dip).max(plateau).max(step);
         mask[i] = normal.max(recovery);
         candidates.push((i, active * unit((post - 3.95) * 8.0), confidence));
     }

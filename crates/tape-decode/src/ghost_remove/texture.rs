@@ -47,24 +47,25 @@ pub(super) fn analyze(f: &[f32]) -> Protection {
             let other = f[j+6] - f[j-6];
             sign * other > sign * g || (j < i && other == g)
         }) { continue; }
-        peaks.push((i, usize::from(g > 0.0)));
+        peaks.push(i);
     }
 
     // Mark the whole cluster, not just individual phase pulses. Keep the
     // weaker tier on lettering boundaries and in patterned fabric.
     let mut mask = vec![0u8; n];
-    let mut counts = [0usize; 2];
+    let mut wide = 0;
     let mut first = 0;
-    for &(pos, direction) in &peaks {
-        counts[direction] += 1;
-        while pos - peaks[first].0 > 2 * RADIUS {
-            counts[peaks[first].1] -= 1;
+    for (index, &pos) in peaks.iter().enumerate() {
+        while pos - peaks[first] > 2 * RADIUS {
             first += 1;
         }
-        let count = counts[0] + counts[1];
-        if count < 5 && counts[0].max(counts[1]) < 4 { continue; }
+        // Preserve pairs of isolated contours. Wider patterns such as
+        // checks can still qualify through a second, longer window.
+        while pos - peaks[wide] > 4 * RADIUS { wide += 1; }
+        let count = index + 1 - first;
+        if count < 7 && index + 1 - wide < 10 { continue; }
         let level = if count >= 9 { 2 } else { 1 };
-        let lo = peaks[first].0.saturating_sub(126);
+        let lo = peaks[first].saturating_sub(126);
         let hi = n.min(pos + 161);
         for v in &mut mask[lo..hi] { *v = (*v).max(level); }
     }
@@ -99,6 +100,16 @@ pub(super) fn analyze(f: &[f32]) -> Protection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn separate_contours_retain_full_correction() {
+        let mut f = vec![4.2; 9 * LINE];
+        for row in 0..9 {
+            for x in [1100, 1150, 1240] { f[row * LINE + x] = 6.0; }
+        }
+        let p = analyze(&f);
+        assert_eq!(p.model_gain(4 * LINE + 1150), 1.0);
+    }
 
     #[test]
     fn isolated_and_repeated_edges_are_distinct() {
