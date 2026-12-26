@@ -35,14 +35,14 @@ struct Correction {
     strong: bool,
 }
 
-fn avg(x: &[f32], i: usize, n: usize) -> f32 {
+pub(super) fn avg(x: &[f32], i: usize, n: usize) -> f32 {
     let a = i - n / 2;
     (x[a..a+n].iter().map(|&v| v as f64).sum::<f64>() / n as f64) as f32
 }
 
 // Max-pool sparse event weights along each line, then average the other
 // lines. Never wrap from one end of the processing batch to the other.
-fn support(src: &[f32], i: usize, radius: usize, lines: usize) -> f32 {
+pub(super) fn support(src: &[f32], i: usize, radius: usize, lines: usize) -> f32 {
     let mut total = 0.0;
     for j in 1..=lines {
         for center in [i.checked_sub(j * LINE), Some(i + j * LINE)].into_iter().flatten() {
@@ -243,9 +243,12 @@ impl Trace {
                 let valley = avg(f,i+14,5);
                 let w = unit((m.white+0.85*support(&white_mask,i,14,2)-0.5)*1.6)
                     * unit((valley-3.72)*3.0);
-                add_base(&mut phase,i,1,a*(1.0-w));
-                add_base(&mut phase,i,2,w);
-                add_base(&mut phase,i,3,w*unit((5.14-valley)/0.72));
+                // Do not drive the base pulses from an FM collapse before a rise.
+                // Keep the original confidence for the two learned stages.
+                let guard = unit((f[i-6] - 2.5) / 0.9);
+                add_base(&mut phase,i,1,guard*a*(1.0-w));
+                add_base(&mut phase,i,2,guard*w);
+                add_base(&mut phase,i,3,guard*w*unit((5.14-valley)/0.72));
                 let wt = w.max(unit((avg(f,i+6,5)-5.67)*4.0) * unit((valley-3.85)*2.5)
                     * unit((avg(f,i+20,5)-4.19)*3.0));
                 if wt > 0.001 { wide.push(Event { i, weight: wt, confidence: w }); }
@@ -262,7 +265,7 @@ impl Trace {
 
 // Reuse the original H analysis. Discard FFT wraparound before looking at
 // neighboring PAL lines, and retain the original quadrature pair for S5.
-pub(super) fn preprocess(plan: &GhostRemove, input: &[f32], fft: &mut Workspace) -> Vec<f32> {
+pub(super) fn preprocess(plan: &GhostRemove, input: &[f32], fft: &mut Workspace) -> (Vec<f32>, Vec<f32>) {
     let n = input.len();
     let mut trace = Trace {
         re: Vec::with_capacity(n), im: Vec::with_capacity(n), f: Vec::with_capacity(n),
@@ -291,7 +294,7 @@ pub(super) fn preprocess(plan: &GhostRemove, input: &[f32], fft: &mut Workspace)
             *v = (*v + (cos-1.0)*trace.re[i] - sin*trace.im[i]).round_ties_even();
         }
     }
-    h
+    (h, trace.f)
 }
 
 #[cfg(test)]
@@ -328,7 +331,7 @@ mod tests {
         let mut fft = Workspace::default();
         fft.prepare(&plan);
         for offset in [0, 15701] {
-            let rf = preprocess(&plan, &input[offset..], &mut fft);
+            let (rf, _) = preprocess(&plan, &input[offset..], &mut fft);
             for (j, &sample) in expected.iter().enumerate() {
                 let err = rf[center - offset - 6 + j] - f32::from(sample);
                 assert!(err.abs() <= 4.0, "S5 sample {j}, offset {offset}, error {err}");

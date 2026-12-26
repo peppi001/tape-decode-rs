@@ -4,6 +4,8 @@
 mod taps;
 mod s5;
 mod s5_model;
+mod m1;
+mod m1_model;
 
 use num_complex::Complex32;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
@@ -482,19 +484,21 @@ impl GhostRemove {
         FFT_WORK.with(|cell| {
             let mut work = cell.borrow_mut();
             work.prepare(self);
-            let rf = measure(|t| &mut t.h, || s5::preprocess(self, input, &mut work));
+            let (rf, original) = measure(|t| &mut t.h, || s5::preprocess(self, input, &mut work));
+            let edges = measure(|t| &mut t.t, || m1::detect(&original));
             for (index, dst) in out.chunks_mut(T_PAYLOAD).enumerate() {
                 let start = HALO - T_HALO + index * T_PAYLOAD;
                 let len = dst.len() + 2 * T_HALO;
                 let mut x = Signal::zeroed();
                 x[..len].copy_from_slice(&rf[start..start+len]);
-                self.finish_block(x, dst, &mut work)?;
+                self.finish_block(x, dst, &mut work, &edges, start)?;
             }
             Ok(())
         })
     }
 
-    fn finish_block(&self, x: Signal, out: &mut [f32], fft: &mut Workspace) -> anyhow::Result<()> {
+    fn finish_block(&self, x: Signal, out: &mut [f32], fft: &mut Workspace,
+                    edges: &[m1::Edge], start: usize) -> anyhow::Result<()> {
         use Filter::*;
         let z = measure(|t| &mut t.z, || self.condition(x, fft));
         measure(|t| &mut t.t, || {
@@ -505,10 +509,15 @@ impl GhostRemove {
             let projected = fft.last_filter(self, Project);
             // The correction is no longer needed in the time domain.
             Workspace::transform(self, &mut correction, &mut fft.bins, &mut fft.scratch);
-            let restored = fft.last_filter(self, Inverse);
+            let mut restored = fft.last_filter(self, Inverse);
+            // Retain the overlap for M1 so pulses can cross T block boundaries.
+            for (i, sample) in restored.iter_mut().enumerate() {
+                *sample = (z[i] + (1.0 - pulse[i]) * (*sample - projected[i])).round_ties_even();
+            }
+            m1::apply(self, fft, &mut restored, edges, start, out.len());
             for (j, dst) in out.iter_mut().enumerate() {
                 let i = T_HALO + j;
-                let value = (z[i] + (1.0 - pulse[i]) * (restored[i] - projected[i])).round_ties_even();
+                let value = restored[i];
                 anyhow::ensure!(value.is_finite() && (-32768.0..=32767.0).contains(&value),
                     "--ghost-remove: RF overflow or non-finite sample; reduce input level");
                 *dst = value / 32768.0;
@@ -732,7 +741,7 @@ mod tests {
         fft.prepare(&plan);
         let mut x = map(|i| input[i] * 32768.0);
         plan.correct_rising_edges(&mut x, &mut fft);
-        plan.finish_block(x, &mut out, &mut fft).unwrap();
+        plan.finish_block(x, &mut out, &mut fft, &[], 0).unwrap();
         for (i, v) in expected.iter().enumerate() {
             let error = out[4160 - T_HALO + i] * 32768.0 - f32::from(*v);
             assert!(error.abs() <= 3.0, "sample {i}, error {error}");

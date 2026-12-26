@@ -128,13 +128,15 @@ tape-decode decode --profile PAL_VHS --frequency 40 --input-format flac \
   --metadata-out trial.tbc.json capture.flac
 ```
 
-The switch applies H, S5 and T to the shared RF stream before FM demodulation.
+The switch applies H, protected S5, T and M1 to the shared RF stream before FM demodulation.
 H corrects rising-edge overshoot. S5 estimates a phase correction from local
 carrier frequency, amplitude and nearby PAL lines, with a second pass for
-narrow bright contours. T then applies RF conditioning, adaptive sideband
-balance and sync protection. Both luma and chroma receive the result.
+narrow bright contours. A low-frequency guard reduces black horizontal streaks
+at unstable rising edges. T applies RF conditioning, adaptive sideband balance
+and sync protection. M1 uses nearby lines and post-T quadrature to reduce
+residual bright outlines. Both luma and chroma receive the result.
 
-S5 uses fixed coefficients fitted to one PAL VHS recording. It can soften
+S5 and M1 use fixed coefficients fitted to one PAL VHS recording. They can soften
 real detail or overcorrect bright edges on other material. Compare moving
 edges and fine highlights before committing to a full decode. The models are
 built into the decoder. No Python, external model file or extra option is
