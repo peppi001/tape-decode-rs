@@ -265,7 +265,7 @@ impl Trace {
 
 // Reuse the original H analysis. Discard FFT wraparound before looking at
 // neighboring PAL lines, and retain the original quadrature pair for S5.
-pub(super) fn preprocess(plan: &GhostRemove, input: &[f32], fft: &mut Workspace) -> (Vec<f32>, Vec<f32>) {
+pub(super) fn preprocess(plan: &GhostRemove, input: &[f32], fft: &mut Workspace) -> (Vec<f32>, Vec<f32>, super::texture::Protection) {
     let n = input.len();
     let mut trace = Trace {
         re: Vec::with_capacity(n), im: Vec::with_capacity(n), f: Vec::with_capacity(n),
@@ -287,14 +287,16 @@ pub(super) fn preprocess(plan: &GhostRemove, input: &[f32], fft: &mut Workspace)
         trace.f.extend_from_slice(&f[range.clone()]);
         h.extend_from_slice(&block[range]);
     }
+    let protection = super::texture::analyze(&trace.f);
     let phase = trace.phase();
     for (i, v) in h.iter_mut().enumerate() {
-        if phase[i] != 0.0 {
-            let (sin,cos) = phase[i].sin_cos();
+        let rotation = phase[i] * protection.model_gain(i);
+        if rotation != 0.0 {
+            let (sin,cos) = rotation.sin_cos();
             *v = (*v + (cos-1.0)*trace.re[i] - sin*trace.im[i]).round_ties_even();
         }
     }
-    (h, trace.f)
+    (h, trace.f, protection)
 }
 
 #[cfg(test)]
@@ -331,7 +333,7 @@ mod tests {
         let mut fft = Workspace::default();
         fft.prepare(&plan);
         for offset in [0, 15701] {
-            let (rf, _) = preprocess(&plan, &input[offset..], &mut fft);
+            let (rf, _, _) = preprocess(&plan, &input[offset..], &mut fft);
             for (j, &sample) in expected.iter().enumerate() {
                 let err = rf[center - offset - 6 + j] - f32::from(sample);
                 assert!(err.abs() <= 4.0, "S5 sample {j}, offset {offset}, error {err}");

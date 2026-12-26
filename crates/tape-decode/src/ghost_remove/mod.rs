@@ -8,6 +8,7 @@ mod m1;
 mod m1_model;
 mod m2;
 mod m2_model;
+mod texture;
 
 use num_complex::Complex32;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
@@ -486,14 +487,15 @@ impl GhostRemove {
         FFT_WORK.with(|cell| {
             let mut work = cell.borrow_mut();
             work.prepare(self);
-            let (rf, original) = measure(|t| &mut t.h, || s5::preprocess(self, input, &mut work));
-            let edges = measure(|t| &mut t.t, || m1::detect(&original));
+            let (rf, original, protection) = measure(|t| &mut t.h, || s5::preprocess(self, input, &mut work));
+            let edges = measure(|t| &mut t.t, || m1::detect(&original, &protection));
             for (index, dst) in out.chunks_mut(T_PAYLOAD).enumerate() {
                 let start = HALO - T_HALO + index * T_PAYLOAD;
                 let len = dst.len() + 2 * T_HALO;
                 let mut x = Signal::zeroed();
                 x[..len].copy_from_slice(&rf[start..start+len]);
                 self.finish_block(x, dst, &mut work, &edges, start)?;
+                protection.restore(input, dst, start + T_HALO);
             }
             Ok(())
         })

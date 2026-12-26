@@ -21,9 +21,16 @@ pub(super) struct Edges {
     second: Vec<Edge>,
 }
 
-pub(super) fn detect(f: &[f32]) -> Edges {
-    let second = super::m2::detect(f);
-    Edges { first: detect_m1(f), second }
+pub(super) fn detect(f: &[f32], protection: &super::texture::Protection) -> Edges {
+    let mut first = detect_m1(f);
+    let mut second = super::m2::detect(f);
+    for edges in [&mut first, &mut second] {
+        edges.retain_mut(|edge| {
+            edge.gain *= protection.model_gain(edge.pos);
+            edge.gain > 0.01
+        });
+    }
+    Edges { first, second }
 }
 
 fn detect_m1(f: &[f32]) -> Vec<Edge> {

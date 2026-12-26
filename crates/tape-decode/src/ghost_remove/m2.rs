@@ -37,12 +37,19 @@ pub(super) fn detect(f: &[f32]) -> Vec<Edge> {
         // S5 guard intact and require a stable recovery on adjacent lines.
         let recovery = dip * unit((pre - 3.94) * 10.0) * dark_start
             * unit((post - 3.92) * 8.0) * unit((end - 3.98) * 8.0) * unit((0.32 - drift) * 6.0);
+        // Avoid driving M2 on every ordinary mid-tone transition. A narrow
+        // dark line between bright plateaus, a strong overshoot or a short
+        // FM collapse can still qualify. Apply this to gap repair as well.
+        let thin = unit((pre - 4.55) * 6.0) * bright;
+        let severe = unit((high - 5.72) * 3.8) * unit((early - 4.73) * 6.0);
+        let ringing = unit((high - 5.76) * 4.0) * unit((4.38 - post) * 8.0);
+        let confidence = thin.max(severe).max(ringing).max(dip);
         mask[i] = normal.max(recovery);
-        candidates.push((i, active * unit((post - 3.95) * 8.0)));
+        candidates.push((i, active * unit((post - 3.95) * 8.0), confidence));
     }
-    candidates.into_iter().filter_map(|(pos, fallback)| {
+    candidates.into_iter().filter_map(|(pos, fallback, confidence)| {
         let hit = support(&mask, pos, 18, 3);
-        let gain = unit((hit - 0.16) * 4.5) * mask[pos].max(unit((hit - 0.53) * 4.0) * fallback);
+        let gain = confidence * unit((hit - 0.16) * 4.5) * mask[pos].max(unit((hit - 0.53) * 4.0) * fallback);
         (gain > 0.02).then(|| Edge {
             pos, gain,
             original: std::array::from_fn(|j| f[pos - 18 + j * 2]),

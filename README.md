@@ -137,6 +137,9 @@ and sync protection. M1 uses nearby lines and post-T quadrature to reduce
 residual bright outlines. M2 detects sustained transitions across nearby PAL
 lines and estimates a final RF phase correction for bright flecks and damaged
 thin dark contours. It attenuates corrections for unfamiliar waveforms.
+Clusters of short transitions on multiple PAL lines reduce S5, M1 and M2
+corrections. The densest clusters bypass restoration to protect fine text.
+M2 also checks the local carrier excursion before treating an isolated edge.
 Both luma and chroma receive the result.
 
 S5, M1 and M2 use fixed coefficients fitted to one PAL VHS recording. They can soften
