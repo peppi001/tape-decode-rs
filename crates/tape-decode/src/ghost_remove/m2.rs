@@ -97,12 +97,60 @@ pub(super) fn predict(edge: &Edge, i: usize, re: &[f32], im: &[f32], fm: &[f32])
         (raw[index] - MU[j]) / SD[j]
     });
     let (c, trust) = estimate(x);
-    pulse(c, edge.gain * trust, 2.5)
+    let mut phase = pulse(c, edge.gain * trust, 2.5);
+    limit_residual(edge, i, fm, &mut phase);
+    phase
+}
+
+// A supported, isolated carrier spike can leave a broad bright ridge
+// even after M2. Only trim residual phase advance between dark plateaus.
+// The phase must return to zero without a second sharp FM excursion.
+fn limit_residual(edge: &Edge, i: usize, fm: &[f32], phase: &mut [f32; WIDTH]) {
+    let x = &edge.original;
+    let before = avg(x, 3, 6);
+    let after = avg(x, 34, 10);
+    let confidence = edge.gain * unit((x[12] - 5.46) * 3.5)
+        * unit((4.42 - before.max(after)) * 8.0)
+        * unit((before.min(after) - 3.86) * 9.0)
+        * unit((0.32 - (after - before).abs()) * 8.0);
+    if confidence <= 0.0 { return; }
+    const ORIGIN: usize = 35;
+    let target = before.max(after).max(avg(fm, i + 56, 24));
+    let excess = (avg(fm, i + 14, 32) - target - 0.045) * 32.0 / super::SCALE
+        + phase[ORIGIN + 29] - phase[ORIGIN - 3];
+    let trim = confidence * excess.clamp(0.0, 1.45);
+    if trim == 0.0 { return; }
+    let smooth = |t: f32| {
+        let v = unit(t);
+        v * v * (3.0 - 2.0 * v)
+    };
+    for (j, value) in phase.iter_mut().enumerate() {
+        let t = j as f32 - ORIGIN as f32;
+        *value -= trim * smooth((t + 5.0) / 34.0) * smooth((145.0 - t) / 116.0);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn residual_trim_preserves_steps_and_rejoins_original_phase() {
+        let mut edge = Edge { pos: 100, gain: 1.0, original: [4.15; 39] };
+        edge.original[12] = 6.1;
+        let mut fm = [4.15; 200];
+        let mut phase = [0.0; WIDTH];
+        limit_residual(&edge, 100, &fm, &mut phase);
+        assert_eq!(phase, [0.0; WIDTH]);
+        fm[98..130].fill(4.6);
+        limit_residual(&edge, 100, &fm, &mut phase);
+        assert!(phase[64] < -1.0);
+        assert_eq!((phase[0], phase[WIDTH-1]), (0.0, 0.0));
+        edge.original[29..].fill(4.8);
+        phase.fill(0.0);
+        limit_residual(&edge, 100, &fm, &mut phase);
+        assert_eq!(phase, [0.0; WIDTH]);
+    }
 
     #[test]
     fn calibration_and_outlier_rejection() {
