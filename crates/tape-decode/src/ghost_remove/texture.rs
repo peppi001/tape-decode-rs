@@ -75,6 +75,49 @@ fn protect_crossings(f: &[f32], peaks: &[usize], strength: &mut [f32]) {
     }
 }
 
+// A repeated short impulse can also be the first lobe of ringing.
+// Look for an undershoot followed by a rebound on distinct nearby lines.
+// A strip that widens nearby is evidence against that interpretation.
+struct Profile {
+    pos: usize,
+    ringing: f32,
+    wide: f32,
+}
+
+fn profiles(f: &[f32], peaks: &[usize]) -> Vec<Profile> {
+    use super::s5::avg;
+    peaks.iter().copied().filter_map(|pos| {
+        if pos < 40 || pos + 67 > f.len() || f[pos+6] < 5.42
+            || f[pos+6] <= f[pos-6] { return None; }
+        let trough = avg(f, pos+16, 8);
+        let rebound = avg(f, pos+27, 10);
+        let ringing = unit((4.19 - trough) * 8.0)
+            * unit((rebound - trough - 0.12) * 6.0)
+            * unit((4.46 - avg(f, pos-27, 24)) * 10.0)
+            * unit((4.54 - avg(f, pos+55, 24)) * 8.0);
+        let wide = unit((avg(f, pos+16, 13) - 4.43) * 5.0);
+        Some(Profile { pos, ringing, wide })
+    }).collect()
+}
+
+fn track_gain(profiles: &[Profile], p: usize) -> f32 {
+    let (mut rings, mut strips) = (0.0, 0.0);
+    for row in -6isize..=6 {
+        let Some(center) = p.checked_add_signed(row * LINE as isize) else { continue; };
+        let radius = 7 + 6 * row.unsigned_abs();
+        let start = profiles.partition_point(|v| v.pos < center.saturating_sub(radius));
+        let (mut ring, mut strip) = (0.0f32, 0.0f32);
+        for v in &profiles[start..] {
+            if v.pos > center + radius { break; }
+            ring = ring.max(v.ringing);
+            strip = strip.max(v.wide);
+        }
+        rings += ring;
+        strips += strip;
+    }
+    1.0 - unit((rings - 1.7) / 2.3) * unit((2.1 - strips) / 1.4)
+}
+
 // A narrow highlight may persist for many lines without ever widening.
 // Protect the measured RF pulse and the tail of its phase correction.
 // Count distinct neighboring lines, never multiple peaks on one line.
@@ -89,6 +132,8 @@ fn protect_narrow_tracks(f: &[f32], peaks: &[usize], strength: &mut [f32]) {
             && avg(f, p+55, 24) < 4.46
             && (3.85..4.85).contains(&avg(f, p-27, 24))
     }).collect();
+    if tracks.len() < 3 { return; }
+    let evidence = profiles(f, peaks);
     for &p in &tracks {
         let mut count = 0;
         for row in [-3isize, -2, -1, 1, 2, 3] {
@@ -99,7 +144,7 @@ fn protect_narrow_tracks(f: &[f32], peaks: &[usize], strength: &mut [f32]) {
             if count == 2 { break; }
         }
         if count < 2 { continue; }
-        preserve_track(strength, p);
+        preserve_track(strength, p, track_gain(&evidence, p));
         // FM can briefly collapse on a steep edge. Bridge one missing
         // detection only between aligned pulses, and only if a collapse
         // is actually present. Keep the samples from this line.
@@ -109,15 +154,15 @@ fn protect_narrow_tracks(f: &[f32], peaks: &[usize], strength: &mut [f32]) {
             let mid = p + (next - p) / 2;
             if avg(f, mid+6, 6) < 2.65 && avg(f, mid-24, 20) > 3.85
                 && (3.85..4.50).contains(&avg(f, mid+55, 24)) {
-                preserve_track(strength, mid);
+                preserve_track(strength, mid, track_gain(&evidence, mid));
             }
         }
     }
 }
 
-fn preserve_track(strength: &mut [f32], p: usize) {
+fn preserve_track(strength: &mut [f32], p: usize, gain: f32) {
     for (j, v) in strength[p-80..=p+176].iter_mut().enumerate() {
-        *v = (*v).max(2.0 * unit(j.min(256-j) as f32 / 64.0));
+        *v = (*v).max(2.0 * gain * unit(j.min(256-j) as f32 / 64.0));
     }
 }
 
@@ -214,6 +259,24 @@ mod tests {
         assert_eq!(analyze(&f).strength[p], 2.0);
         f[p+3..p+12].fill(4.15);
         assert_eq!(analyze(&f).strength[p], 0.0);
+    }
+
+    #[test]
+    fn recurrent_ringing_does_not_restore_the_raw_echo() {
+        let mut f = vec![4.15; 15 * LINE];
+        let p = 7 * LINE + 1200;
+        for row in 1..14 {
+            let x = row * LINE + 1200;
+            f[x+3..x+12].fill(5.55);
+            f[x+6] = 6.05;
+            f[x+12..x+20].fill(3.65);
+            f[x+22..x+32].fill(4.55);
+        }
+        assert_eq!(analyze(&f).strength[p], 0.0);
+        for x in [p + 4*LINE, p + 5*LINE, p + 6*LINE] {
+            f[x+10..x+26].fill(5.05);
+        }
+        assert_eq!(analyze(&f).strength[p], 2.0);
     }
 
     #[test]
