@@ -82,6 +82,7 @@ struct Profile {
     pos: usize,
     ringing: f32,
     wide: f32,
+    area: f32,
 }
 
 fn profiles(f: &[f32], peaks: &[usize]) -> Vec<Profile> {
@@ -96,26 +97,34 @@ fn profiles(f: &[f32], peaks: &[usize]) -> Vec<Profile> {
             * unit((4.46 - avg(f, pos-27, 24)) * 10.0)
             * unit((4.54 - avg(f, pos+55, 24)) * 8.0);
         let wide = unit((avg(f, pos+16, 13) - 4.43) * 5.0);
-        Some(Profile { pos, ringing, wide })
+        // As the strip narrows, a short fixed window can straddle the
+        // falling edge. Integrated FM is less sensitive to peak timing.
+        let area = unit((avg(f, pos+13, 26) - 4.71) * 6.0);
+        Some(Profile { pos, ringing, wide, area })
     }).collect()
 }
 
 fn track_gain(profiles: &[Profile], p: usize) -> f32 {
-    let (mut rings, mut strips) = (0.0, 0.0);
+    let (mut rings, mut strips, mut areas) = (0.0, 0.0, 0.0);
     for row in -6isize..=6 {
         let Some(center) = p.checked_add_signed(row * LINE as isize) else { continue; };
         let radius = 7 + 6 * row.unsigned_abs();
         let start = profiles.partition_point(|v| v.pos < center.saturating_sub(radius));
         let (mut ring, mut strip) = (0.0f32, 0.0f32);
+        let mut area = 0.0f32;
         for v in &profiles[start..] {
             if v.pos > center + radius { break; }
             ring = ring.max(v.ringing);
             strip = strip.max(v.wide);
+            area = area.max(v.area);
         }
         rings += ring;
         strips += strip;
+        areas += area;
     }
-    1.0 - unit((rings - 1.7) / 2.3) * unit((2.1 - strips) / 1.4)
+    let pulse_support = unit((areas - 1.9) / 1.8);
+    let plateau_support = unit((strips - 0.65) / 1.65);
+    1.0 - unit((rings - 1.6) / 3.2) * (1.0 - plateau_support.max(pulse_support))
 }
 
 // A narrow highlight may persist for many lines without ever widening.
@@ -259,6 +268,20 @@ mod tests {
         assert_eq!(analyze(&f).strength[p], 2.0);
         f[p+3..p+12].fill(4.15);
         assert_eq!(analyze(&f).strength[p], 0.0);
+    }
+
+    #[test]
+    fn intermediate_widths_keep_integrated_carrier_support() {
+        let p = 7 * LINE;
+        let mut profiles: Vec<_> = (1..=13).map(|row| Profile {
+            pos: row * LINE, ringing: 1.0, wide: 0.0, area: 0.0,
+        }).collect();
+        assert_eq!(track_gain(&profiles, p), 0.0);
+        for v in &mut profiles { v.area = 0.22; }
+        let partial = track_gain(&profiles, p);
+        assert!(partial > 0.0 && partial < 1.0);
+        for v in &mut profiles { v.area = 0.4; }
+        assert_eq!(track_gain(&profiles, p), 1.0);
     }
 
     #[test]
