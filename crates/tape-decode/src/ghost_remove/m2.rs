@@ -14,6 +14,7 @@ fn delayed_lobe(early: f32, post: f32, trough: f32) -> f32 {
 pub(super) fn detect(f: &[f32]) -> Vec<Edge> {
     let mut mask = vec![0.0; f.len()];
     let mut spikes = vec![0.0; f.len()];
+    let mut highlights = vec![0.0; f.len()];
     let mut candidates = Vec::new();
     for i in 151..f.len().saturating_sub(150) {
         let low = f[i - 6];
@@ -66,14 +67,34 @@ pub(super) fn detect(f: &[f32]) -> Vec<Edge> {
             * unit((4.41 - post) * 9.0) * unit((post - 3.64 + 0.20 * delayed) * 7.0)
             * unit((4.56 - end) * 6.0) * unit((end - 3.84) * 8.0)
             * unit((4.62 - early) * 7.0).max(delayed) * unit((low - 3.24) * 3.0);
+        // A bright strip between dark surfaces also produces a delayed
+        // undershoot. Look for a sustained white level AFTER the initial
+        // peak and a separate falling edge. A single spike is insufficient.
+        if pre < 4.49 && end < 4.53 && high > 5.32 {
+            let middle = avg(f, i + 17, 14);
+            let tail = avg(f, i + 21, 10);
+            let low_after = f[i+25..=i+56].iter().copied().fold(f32::INFINITY, f32::min);
+            highlights[i] = unit((middle - 4.51) * 5.0)
+                * unit((tail - 4.46) * 5.0)
+                * unit((tail - low_after - 0.62) * 4.0)
+                * unit((4.53 - end) * 6.0);
+        }
         mask[i] = normal.max(recovery);
-        candidates.push((i, active * unit((post - 3.95) * 8.0), confidence));
+        candidates.push((i, active * unit((post - 3.95) * 8.0), confidence, pre < 4.49 && end < 4.53));
     }
-    candidates.into_iter().filter_map(|(pos, fallback, confidence)| {
+    candidates.into_iter().filter_map(|(pos, fallback, confidence, dark_sides)| {
         let hit = support(&mask, pos, 18, 3);
         let gain = confidence * unit((hit - 0.16) * 4.5) * mask[pos].max(unit((hit - 0.53) * 4.0) * fallback);
         let gain = if spikes[pos] > 0.0 {
             gain.max(spikes[pos] * unit((support(&spikes, pos, 14, 3) - 0.42) * 3.6))
+        } else { gain };
+        // Apply after both detection paths so gap repair cannot erase
+        // repeated bright detail. Keep the existing M1 output there.
+        let gain = if gain > 0.02 && dark_sides {
+            let nearby = support(&highlights, pos, 20, 3);
+            let keep = unit((nearby - 0.15) * 2.8)
+                * unit(highlights[pos] + unit((nearby - 0.36) * 3.2));
+            gain * (1.0 - keep)
         } else { gain };
         (gain > 0.02).then(|| Edge {
             pos, gain,
@@ -166,6 +187,22 @@ fn limit_residual(edge: &Edge, i: usize, fm: &[f32], phase: &mut [f32; WIDTH]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserve_supported_bright_intervals_but_correct_isolated_spikes() {
+        let mut f = vec![4.15; 24000];
+        for row in 0..7 {
+            let p = 4320 + row * 2560;
+            f[p + 6] = 6.1;
+            f[p + 34..p + 43].fill(3.55);
+        }
+        assert!(detect(&f).iter().any(|e| e.pos == 12000));
+        for row in 0..7 {
+            let p = 4320 + row * 2560;
+            f[p + 10..p + 29].fill(5.05);
+        }
+        assert!(!detect(&f).iter().any(|e| e.pos == 12000));
+    }
 
     #[test]
     fn delayed_return_requires_a_trough_and_a_dark_background() {
