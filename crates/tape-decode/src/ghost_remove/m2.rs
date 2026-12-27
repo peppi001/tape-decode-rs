@@ -129,7 +129,9 @@ fn limit_residual(edge: &Edge, i: usize, fm: &[f32], phase: &mut [f32; WIDTH]) {
     let target = before.max(after).max(avg(fm, i + 56, 24));
     let excess = (avg(fm, i + 14, 32) - target - 0.045) * 32.0 / super::SCALE
         + phase[ORIGIN + 29] - phase[ORIGIN - 3];
-    let trim = confidence * excess.clamp(0.0, 1.45);
+    // Leave headroom for the decoder's de-emphasis. With small residuals,
+    // a full phase cancellation can turn the ridge into a dark streak.
+    let trim = confidence * 0.65 * (excess - 0.75).clamp(0.0, 1.20);
     if trim == 0.0 { return; }
     let smooth = |t: f32| {
         let v = unit(t);
@@ -165,9 +167,12 @@ mod tests {
         let mut phase = [0.0; WIDTH];
         limit_residual(&edge, 100, &fm, &mut phase);
         assert_eq!(phase, [0.0; WIDTH]);
+        fm[98..130].fill(4.31);
+        limit_residual(&edge, 100, &fm, &mut phase);
+        assert_eq!(phase, [0.0; WIDTH]);
         fm[98..130].fill(4.6);
         limit_residual(&edge, 100, &fm, &mut phase);
-        assert!(phase[64] < -1.0);
+        assert!((-0.79..-0.65).contains(&phase[64]));
         assert_eq!((phase[0], phase[WIDTH-1]), (0.0, 0.0));
         edge.original[29..].fill(4.8);
         phase.fill(0.0);
