@@ -75,6 +75,35 @@ fn protect_crossings(f: &[f32], peaks: &[usize], strength: &mut [f32]) {
     }
 }
 
+// A narrow highlight may persist for many lines without ever widening.
+// Protect the measured RF pulse and the tail of its phase correction.
+// Count distinct neighboring lines, never multiple peaks on one line.
+fn protect_narrow_tracks(f: &[f32], peaks: &[usize], strength: &mut [f32]) {
+    use super::s5::avg;
+    let tracks: Vec<usize> = peaks.iter().copied().filter(|&p| {
+        p >= 80 && p + 176 < f.len()
+            && f[p+6] > 5.52 && f[p+6] - f[p-6] > 1.08
+            && avg(f, p+7, 9) > 5.15
+            && avg(f, p+17, 14) < 4.92
+            && avg(f, p+55, 24) < 4.46
+            && (3.85..4.85).contains(&avg(f, p-27, 24))
+    }).collect();
+    for &p in &tracks {
+        let mut count = 0;
+        for row in [-3isize, -2, -1, 1, 2, 3] {
+            let Some(center) = p.checked_add_signed(row * LINE as isize) else { continue; };
+            let radius = 6 + 6 * row.unsigned_abs();
+            let j = tracks.partition_point(|&x| x < center.saturating_sub(radius));
+            if tracks.get(j).is_some_and(|&x| x <= center + radius) { count += 1; }
+            if count == 2 { break; }
+        }
+        if count < 2 { continue; }
+        for (j, v) in strength[p-80..=p+176].iter_mut().enumerate() {
+            *v = (*v).max(2.0 * unit(j.min(256-j) as f32 / 64.0));
+        }
+    }
+}
+
 pub(super) fn analyze(f: &[f32]) -> Protection {
     let n = f.len();
     let mut peaks = Vec::new();
@@ -140,6 +169,7 @@ pub(super) fn analyze(f: &[f32]) -> Protection {
         }
     }
     protect_crossings(f, &peaks, &mut strength);
+    protect_narrow_tracks(f, &peaks, &mut strength);
     Protection { strength }
 }
 
@@ -167,6 +197,24 @@ mod tests {
         assert_eq!(analyze(&f).strength[p], 2.0);
         f[p+3..p+12].fill(4.15);
         assert_eq!(analyze(&f).strength[p], 0.0);
+    }
+
+    #[test]
+    fn narrow_tracks_need_repeated_short_pulses_on_distinct_lines() {
+        let mut f = vec![4.15; 11 * LINE];
+        let p = 5 * LINE + 1200;
+        for (index, x) in [p, p - LINE + 5, p + LINE - 5].into_iter().enumerate() {
+            f[x+3..x+12].fill(5.55);
+            f[x+6] = 6.05;
+            let protection = analyze(&f);
+            if index < 2 {
+                assert_eq!(protection.strength[p], 0.0);
+            } else {
+                assert_eq!(protection.strength[p], 2.0);
+                assert_eq!(protection.strength[p+100], 2.0);
+                assert_eq!(protection.strength[p+176], 0.0);
+            }
+        }
     }
 
     #[test]
