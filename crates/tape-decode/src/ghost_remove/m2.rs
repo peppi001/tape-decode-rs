@@ -7,6 +7,7 @@ use super::unit;
 
 pub(super) fn detect(f: &[f32]) -> Vec<Edge> {
     let mut mask = vec![0.0; f.len()];
+    let mut spikes = vec![0.0; f.len()];
     let mut candidates = Vec::new();
     for i in 151..f.len().saturating_sub(150) {
         let low = f[i - 6];
@@ -48,12 +49,22 @@ pub(super) fn detect(f: &[f32]) -> Vec<Edge> {
         let plateau = unit((post.min(end) - 4.55) * 7.0);
         let step = unit((pre - 4.09) * 14.0) * unit((high - 5.35) * 3.0);
         let confidence = thin.max(severe).max(ringing).max(dip).max(plateau).max(step);
+        // A trailing undershoot can push the post window below black.
+        // Confirm that signature independently on nearby scan lines so it
+        // cannot increase ordinary edge support or trigger gap filling.
+        spikes[i] = dark_start * unit((high - 5.42) * 4.0)
+            * unit((4.41 - post) * 9.0) * unit((post - 3.64) * 7.0)
+            * unit((4.56 - end) * 6.0) * unit((end - 3.84) * 8.0)
+            * unit((4.62 - early) * 7.0) * unit((low - 3.24) * 3.0);
         mask[i] = normal.max(recovery);
         candidates.push((i, active * unit((post - 3.95) * 8.0), confidence));
     }
     candidates.into_iter().filter_map(|(pos, fallback, confidence)| {
         let hit = support(&mask, pos, 18, 3);
         let gain = confidence * unit((hit - 0.16) * 4.5) * mask[pos].max(unit((hit - 0.53) * 4.0) * fallback);
+        let gain = if spikes[pos] > 0.0 {
+            gain.max(spikes[pos] * unit((support(&spikes, pos, 14, 3) - 0.42) * 3.6))
+        } else { gain };
         (gain > 0.02).then(|| Edge {
             pos, gain,
             original: std::array::from_fn(|j| f[pos - 18 + j * 2]),
@@ -133,6 +144,18 @@ fn limit_residual(edge: &Edge, i: usize, fm: &[f32], phase: &mut [f32; WIDTH]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undershoot_needs_a_repeated_dark_spike() {
+        let mut f = vec![4.15; 24000];
+        for row in 0..7 {
+            let p = 4320 + row * 2560;
+            f[p + 6] = 6.1;
+            f[p + 43..p + 67].fill(3.90);
+            if row == 0 { assert!(detect(&f).is_empty()); }
+        }
+        assert!(detect(&f).iter().any(|e| e.pos == 12000 && e.gain > 0.99));
+    }
 
     #[test]
     fn residual_trim_preserves_steps_and_rejoins_original_phase() {
