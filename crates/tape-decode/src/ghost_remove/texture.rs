@@ -83,7 +83,8 @@ fn protect_narrow_tracks(f: &[f32], peaks: &[usize], strength: &mut [f32]) {
     let tracks: Vec<usize> = peaks.iter().copied().filter(|&p| {
         p >= 80 && p + 176 < f.len()
             && f[p+6] > 5.52 && f[p+6] - f[p-6] > 1.08
-            && avg(f, p+7, 9) > 5.15
+            && (avg(f, p+7, 9) > 5.15
+                || avg(f, p+5, 9) > 5.15 || avg(f, p+9, 9) > 5.15)
             && avg(f, p+17, 14) < 4.92
             && avg(f, p+55, 24) < 4.46
             && (3.85..4.85).contains(&avg(f, p-27, 24))
@@ -98,9 +99,25 @@ fn protect_narrow_tracks(f: &[f32], peaks: &[usize], strength: &mut [f32]) {
             if count == 2 { break; }
         }
         if count < 2 { continue; }
-        for (j, v) in strength[p-80..=p+176].iter_mut().enumerate() {
-            *v = (*v).max(2.0 * unit(j.min(256-j) as f32 / 64.0));
+        preserve_track(strength, p);
+        // FM can briefly collapse on a steep edge. Bridge one missing
+        // detection only between aligned pulses, and only if a collapse
+        // is actually present. Keep the samples from this line.
+        let center = p + 2 * LINE;
+        let j = tracks.partition_point(|&x| x < center - 18);
+        if let Some(&next) = tracks.get(j).filter(|&&x| x <= center + 18) {
+            let mid = p + (next - p) / 2;
+            if avg(f, mid+6, 6) < 2.65 && avg(f, mid-24, 20) > 3.85
+                && (3.85..4.50).contains(&avg(f, mid+55, 24)) {
+                preserve_track(strength, mid);
+            }
         }
+    }
+}
+
+fn preserve_track(strength: &mut [f32], p: usize) {
+    for (j, v) in strength[p-80..=p+176].iter_mut().enumerate() {
+        *v = (*v).max(2.0 * unit(j.min(256-j) as f32 / 64.0));
     }
 }
 
@@ -197,6 +214,19 @@ mod tests {
         assert_eq!(analyze(&f).strength[p], 2.0);
         f[p+3..p+12].fill(4.15);
         assert_eq!(analyze(&f).strength[p], 0.0);
+    }
+
+    #[test]
+    fn bridge_only_a_confirmed_fm_collapse() {
+        let mut f = vec![4.15; 11 * LINE];
+        let p = 5 * LINE + 1100;
+        for x in [p - 2*LINE, p - LINE, p + LINE, p + 2*LINE] {
+            f[x+3..x+12].fill(5.55);
+            f[x+6] = 6.05;
+        }
+        assert_eq!(analyze(&f).strength[p], 0.0);
+        f[p+3..p+11].fill(1.25);
+        assert_eq!(analyze(&f).strength[p], 2.0);
     }
 
     #[test]
