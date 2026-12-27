@@ -30,6 +30,51 @@ impl Protection {
     }
 }
 
+// Where a bright strip crosses a dark horizontal edge, the strip can
+// narrow for a few lines. Follow the rising edge on both sides, but only
+// protect a line if its own RF still contains a strong short pulse.
+fn protect_crossings(f: &[f32], peaks: &[usize], strength: &mut [f32]) {
+    use super::s5::avg;
+    const REACH: usize = 6;
+    let mut sustained = Vec::new();
+    let mut short = Vec::new();
+    for &p in peaks {
+        if p < 48 || p + 72 >= f.len() || f[p+6] < 5.55 || f[p+6] - f[p-6] < 1.15
+            || !(3.92..4.43).contains(&avg(f, p-27, 24)) {
+            continue;
+        }
+        let middle = avg(f, p+17, 14);
+        if middle >= 4.65 && avg(f, p+21, 10) >= 4.58 {
+            sustained.push(p);
+        } else if avg(f, p+7, 9) > 5.32 && avg(f, p+52, 22) < 4.44 {
+            short.push(p);
+        }
+    }
+    if sustained.len() < 4 { return; }
+    for p in short {
+        if p < REACH*LINE + 48 || p + REACH*LINE + 48 >= f.len() { continue; }
+        // Allow sub-line timing variation. Require two distinct lines
+        // above and below on the same trajectory, not just nearby peaks.
+        let aligned = (-7isize..=7).any(|slope| {
+            let stride = (LINE as isize + slope) as usize;
+            [false, true].into_iter().all(|forward| {
+                (1..=REACH).filter(|&row| {
+                    let center = if forward { p + row*stride } else { p - row*stride };
+                    let j = sustained.partition_point(|&x| x < center - 6);
+                    sustained.get(j).is_some_and(|&x| x <= center + 6)
+                }).take(2).count() == 2
+            })
+        });
+        if !aligned { continue; }
+        // Keep the original samples through the crossing. Taper only
+        // the correction, never interpolate picture content between lines.
+        for (j, v) in strength[p-80..=p+124].iter_mut().enumerate() {
+            let weight = unit(j.min(204-j) as f32 / 64.0);
+            *v = (*v).max(2.0 * weight);
+        }
+    }
+}
+
 pub(super) fn analyze(f: &[f32]) -> Protection {
     let n = f.len();
     let mut peaks = Vec::new();
@@ -94,12 +139,35 @@ pub(super) fn analyze(f: &[f32]) -> Protection {
             }
         }
     }
+    protect_crossings(f, &peaks, &mut strength);
     Protection { strength }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_crossing_requires_local_pulse_and_two_sided_support() {
+        let mut f = vec![4.15; 15 * LINE];
+        let p = 7 * LINE + 1200;
+        let stride = LINE - 5;
+        let add = |f: &mut [f32], x: usize| {
+            f[x+3..x+12].fill(5.8);
+            f[x+6] = 6.1;
+            f[x+12..x+28].fill(5.0);
+        };
+        add(&mut f, p - 2*stride);
+        add(&mut f, p - 3*stride);
+        f[p+3..p+12].fill(5.8);
+        f[p+6] = 6.1;
+        assert_eq!(analyze(&f).strength[p], 0.0);
+        add(&mut f, p + 3*stride);
+        add(&mut f, p + 4*stride);
+        assert_eq!(analyze(&f).strength[p], 2.0);
+        f[p+3..p+12].fill(4.15);
+        assert_eq!(analyze(&f).strength[p], 0.0);
+    }
 
     #[test]
     fn separate_contours_retain_full_correction() {
