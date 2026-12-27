@@ -5,6 +5,12 @@ use super::m2_model::{CENT, MU, SD, W1, W2, W3};
 use super::s5::{avg, support};
 use super::unit;
 
+// Follow a delayed undershoot instead of assuming that the carrier is
+// already back near black at sample 30. Require a second, negative lobe.
+fn delayed_lobe(early: f32, post: f32, trough: f32) -> f32 {
+    unit((early - post - 0.19) * 6.0) * unit((4.04 - trough) * 5.0)
+}
+
 pub(super) fn detect(f: &[f32]) -> Vec<Edge> {
     let mut mask = vec![0.0; f.len()];
     let mut spikes = vec![0.0; f.len()];
@@ -52,10 +58,14 @@ pub(super) fn detect(f: &[f32]) -> Vec<Edge> {
         // A trailing undershoot can push the post window below black.
         // Confirm that signature independently on nearby scan lines so it
         // cannot increase ordinary edge support or trigger gap filling.
+        let delayed = if high > 5.42 && early > 4.45 && post < 4.35 {
+            let trough = f[i+34..=i+54].iter().copied().fold(f32::INFINITY, f32::min);
+            delayed_lobe(early, post, trough)
+        } else { 0.0 };
         spikes[i] = dark_start * unit((high - 5.42) * 4.0)
-            * unit((4.41 - post) * 9.0) * unit((post - 3.64) * 7.0)
+            * unit((4.41 - post) * 9.0) * unit((post - 3.64 + 0.20 * delayed) * 7.0)
             * unit((4.56 - end) * 6.0) * unit((end - 3.84) * 8.0)
-            * unit((4.62 - early) * 7.0) * unit((low - 3.24) * 3.0);
+            * unit((4.62 - early) * 7.0).max(delayed) * unit((low - 3.24) * 3.0);
         mask[i] = normal.max(recovery);
         candidates.push((i, active * unit((post - 3.95) * 8.0), confidence));
     }
@@ -120,11 +130,16 @@ fn limit_residual(edge: &Edge, i: usize, fm: &[f32], phase: &mut [f32; WIDTH]) {
     let x = &edge.original;
     let before = avg(x, 3, 6);
     let after = avg(x, 34, 10);
+    let trough = x[26..=36].iter().copied().fold(f32::INFINITY, f32::min);
+    let early = avg(x, 24, 10);
+    let delayed = delayed_lobe(early, after, trough) * unit((early - 4.36) * 5.0)
+        * unit((x[12] - 5.54) * 4.0) * unit((4.37 - before) * 8.0)
+        * unit((before - 3.84) * 8.0) * unit((4.33 - after) * 8.0);
     let confidence = edge.gain * unit((x[12] - 5.46) * 3.5)
         * unit((4.42 - before.max(after)) * 8.0)
         * unit((before.min(after) - 3.86) * 9.0)
         * unit((0.32 - (after - before).abs()) * 8.0);
-    if confidence <= 0.0 { return; }
+    if confidence <= 0.0 && delayed <= 0.0 { return; }
     const ORIGIN: usize = 35;
     let target = before.max(after).max(avg(fm, i + 56, 24));
     let excess = (avg(fm, i + 14, 32) - target - 0.045) * 32.0 / super::SCALE
@@ -132,13 +147,18 @@ fn limit_residual(edge: &Edge, i: usize, fm: &[f32], phase: &mut [f32; WIDTH]) {
     // Leave headroom for the decoder's de-emphasis. With small residuals,
     // a full phase cancellation can turn the ridge into a dark streak.
     let trim = confidence * 0.65 * (excess - 0.75).clamp(0.0, 1.20);
-    if trim == 0.0 { return; }
+    // A longer positive lobe needs a longer phase ramp. Bound its area
+    // using the measured phase after M1 and the predicted M2 rotation.
+    let broad = edge.gain * delayed * 0.82 * (excess - 0.52).clamp(0.0, 3.15);
+    let extra = (broad - trim).max(0.0);
+    if trim + extra == 0.0 { return; }
     let smooth = |t: f32| {
         let v = unit(t);
         v * v * (3.0 - 2.0 * v)
     };
     for (j, value) in phase.iter_mut().enumerate() {
         let t = j as f32 - ORIGIN as f32;
+        *value -= extra * smooth((t + 4.0) / 39.0) * smooth((105.0 - t) / 70.0);
         *value -= trim * smooth((t + 5.0) / 34.0) * smooth((145.0 - t) / 116.0);
     }
 }
@@ -146,6 +166,24 @@ fn limit_residual(edge: &Edge, i: usize, fm: &[f32], phase: &mut [f32; WIDTH]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_return_requires_a_trough_and_a_dark_background() {
+        let mut f = vec![4.15; 24000];
+        for row in 0..7 {
+            let p = 4320 + row * 2560;
+            f[p + 6] = 6.1;
+            f[p + 19..p + 41].fill(4.85);
+            f[p + 41..p + 54].fill(3.55);
+        }
+        let supported = |f: &[f32]| detect(f).iter().any(|e| e.pos == 12000 && e.gain > 0.95);
+        assert!(supported(&f));
+        f[12041..12054].fill(4.15);
+        assert!(!supported(&f));
+        f[12041..12054].fill(3.55);
+        f[12071..12099].fill(4.86);
+        assert!(!supported(&f));
+    }
 
     #[test]
     fn undershoot_needs_a_repeated_dark_spike() {
