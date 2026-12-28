@@ -296,6 +296,35 @@ fn protect_rims(f: &[f32], peaks: &[usize], strength: &mut [f32]) {
     }
 }
 
+// A sustained bright band with a deep falling edge can be mistaken
+// for an isolated overshoot. Guard its leading edge only when the
+// plateau and the subsequent carrier dip recur on neighboring lines.
+fn protect_bright_bands(f: &[f32], peaks: &[usize], strength: &mut [f32]) {
+    use super::s5::avg;
+    let bands: Vec<_> = peaks.iter().copied().filter(|&p| {
+        if p < 64 || p + 80 >= f.len() || f[p+6] <= f[p-6]
+            || avg(f, p-7, 8) > 4.12 || avg(f, p+16, 10) < 4.66
+            || avg(f, p+31, 14) < 4.58 { return false; }
+        (43..=66).step_by(3).any(|j| avg(f, p+j, 7) < 3.65)
+    }).collect();
+    if bands.len() < 4 { return; }
+    for &p in &bands {
+        let mut count = 0;
+        for row in [-3isize, -2, -1, 1, 2, 3] {
+            let Some(center) = p.checked_add_signed(row * LINE as isize) else { continue; };
+            let radius = 11 + 5 * row.unsigned_abs();
+            let j = bands.partition_point(|&x| x < center.saturating_sub(radius));
+            if bands.get(j).is_some_and(|&x| x <= center + radius) { count += 1; }
+        }
+        let gain = unit((count as f32 - 2.0) * 0.5);
+        if gain > 0.0 {
+            for (j, v) in strength[p-56..=p+64].iter_mut().enumerate() {
+                *v = (*v).max(2.0 * gain * unit(j.min(120-j) as f32 / 36.0));
+            }
+        }
+    }
+}
+
 pub(super) fn analyze(f: &[f32]) -> Protection {
     let n = f.len();
     let mut peaks = Vec::new();
@@ -362,6 +391,7 @@ pub(super) fn analyze(f: &[f32]) -> Protection {
     }
     protect_crossings(f, &peaks, &mut strength);
     protect_rims(f, &peaks, &mut strength);
+    protect_bright_bands(f, &peaks, &mut strength);
     let mut tails = Vec::new();
     protect_narrow_tracks(f, &peaks, &mut strength, &mut tails);
     Protection { strength, tails, corrections: Vec::new() }
@@ -448,6 +478,28 @@ mod tests {
         guard.restore(&input, &mut split[..32], p);
         guard.restore(&input, &mut split[32..], p+32);
         assert_eq!(out, split);
+    }
+
+    #[test]
+    fn bright_band_requires_a_repeated_falling_edge() {
+        let mut f = vec![4.15; 11 * LINE];
+        let p = 5 * LINE + 1100;
+        let mut peaks = Vec::new();
+        let mut strength = vec![0.0; f.len()];
+        for row in 1..10 {
+            let x = row * LINE + 1100;
+            peaks.push(x);
+            f[x-12..x].fill(3.75);
+            f[x+3..x+12].fill(6.0);
+            f[x+12..x+43].fill(4.85);
+        }
+        f[p+48..p+60].fill(3.32);
+        protect_bright_bands(&f, &peaks, &mut strength);
+        assert_eq!(strength[p], 0.0);
+        for &x in &peaks { f[x+48..x+60].fill(3.32); }
+        protect_bright_bands(&f, &peaks, &mut strength);
+        assert_eq!(strength[p], 2.0);
+        assert_eq!(strength[p+64], 0.0);
     }
 
     #[test]
