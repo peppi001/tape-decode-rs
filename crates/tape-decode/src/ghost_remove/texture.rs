@@ -251,14 +251,14 @@ fn preserve_track(strength: &mut [f32], p: usize, gain: f32) {
 fn protect_rims(f: &[f32], peaks: &[usize], strength: &mut [f32]) {
     use super::s5::avg;
     let candidates: Vec<_> = peaks.iter().copied().filter(|&p| {
-        if p < 64 || p + 96 >= f.len() || f[p+6] < 5.34
+        if p < 64 || p + 96 >= f.len() || f[p+6] < 5.28
             || f[p+6] - f[p-6] < 1.03 || avg(f, p+6, 9) < 5.04 {
             return false;
         }
         let before = avg(f, p-27, 24);
         let after = avg(f, p+55, 24);
         (3.98..4.38).contains(&before) && (3.78..4.22).contains(&after)
-            && before - after > 0.015 && avg(f, p+17, 14) < 4.65
+            && before - after > -0.09 && avg(f, p+17, 14) < 4.65
     }).collect();
     if candidates.len() < 5 { return; }
     for &p in &candidates {
@@ -276,8 +276,13 @@ fn protect_rims(f: &[f32], peaks: &[usize], strength: &mut [f32]) {
                 score += unit((step - 0.025) * 20.0);
                 if row != 0 { sides[usize::from(row > 0)] += 1; }
             }
-            if sides[0] > 0 && sides[1] > 0 {
-                support = support.max(unit((score - 3.0) / 2.0));
+            // A noisy line can lose the step but still carry a strong
+            // pulse. It contributes no vote. Require a coherent run on
+            // both sides, or all four neighbors at the end of a run.
+            let both = sides[0] > 0 && sides[1] > 0;
+            let endpoint = sides.contains(&4) && score >= 3.85;
+            if both || endpoint {
+                support = support.max(unit(score - 3.0));
                 if support >= 1.0 { break; }
             }
         }
@@ -463,6 +468,9 @@ mod tests {
             let x = row * stride + 1200;
             f[x+43..x+67].fill(4.01);
         }
+        assert_eq!(analyze(&f).strength[p], 2.0);
+        // A missing background step alone must not punch a hole.
+        f[p+43..p+67].fill(4.17);
         assert_eq!(analyze(&f).strength[p], 2.0);
         f[p..p+40].fill(4.16);
         assert_eq!(analyze(&f).strength[p], 0.0);
