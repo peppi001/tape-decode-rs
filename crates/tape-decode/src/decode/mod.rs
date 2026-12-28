@@ -1259,6 +1259,19 @@ impl Decoder {
         data_start: u64,
         final_chunk: bool,
     ) -> (u64, Vec<WriteableField>) {
+        self.decode_with_original(data, &[], data_start, final_chunk)
+    }
+
+    /// The optional uncorrected RF has the same absolute origin and length
+    /// as data. It supplies dropout evidence even when ghost removal is on.
+    pub fn decode_with_original(
+        &mut self,
+        data: &[f32],
+        original: &[f32],
+        data_start: u64,
+        final_chunk: bool,
+    ) -> (u64, Vec<WriteableField>) {
+        assert!(original.is_empty() || original.len() == data.len());
         let data_start = data_start as usize;
         let readlen = self.spec.readlen();
         let blocksize = BLOCKSIZE;
@@ -1344,7 +1357,8 @@ impl Decoder {
                         completed_blocks = false;
                         break;
                     };
-                    decode_video_block(rawdata, &self.spec, &mut video);
+                    let reference = (!original.is_empty()).then(|| &original[start..start + BLOCKSIZE]);
+                    decode_video_block(rawdata, reference, &self.spec, &mut video);
                 }
                 self.pending_result = if completed_blocks {
                     let rawdecode = FieldData {

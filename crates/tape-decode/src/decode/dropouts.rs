@@ -1,6 +1,6 @@
 use super::*;
 
-fn find_dropouts_rf(
+pub(super) fn find_dropouts_rf(
     env: &[f32],
     start_rf: usize,
     end_rf: usize,

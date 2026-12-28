@@ -28,17 +28,18 @@ fn decode_serial(
     // prefix, or seek forward past it when `start_offset` lands beyond the window.
     let chunk = spec.readlen() + 4 * BLOCKSIZE;
     let mut window: Vec<f32> = Vec::new();
+    let mut original = Vec::new();
     let mut read_buffer = vec![0.0f32; chunk];
     let mut base: u64 = 0;
     let mut read_pos: u64 = 0;
 
     loop {
-        let read = reader.read(&mut read_buffer)?;
+        let read = reader.read_paired(&mut read_buffer, &mut original)?;
         window.extend_from_slice(&read_buffer[..read]);
         let final_chunk = read < chunk;
         read_pos += read as u64;
 
-        let (consumed, fields) = decoder.decode(&window, base, final_chunk);
+        let (consumed, fields) = decoder.decode_with_original(&window, &original, base, final_chunk);
         if !sink(&fields, decoder.metadata().as_ref())? || final_chunk {
             return Ok(());
         }
@@ -50,8 +51,10 @@ fn decode_serial(
             reader.seek_samples(consumed)?;
             read_pos = consumed;
             window.clear();
+            original.clear();
         } else {
             window.drain(..(consumed - base) as usize);
+            if !original.is_empty() { original.drain(..(consumed - base) as usize); }
         }
         base = consumed;
     }
@@ -235,6 +238,7 @@ struct Tape {
 struct BufState {
     /// Buffered input samples (widened to `f32`) covering `[start, start + buf.len())`.
     buf: Vec<f32>,
+    original: Vec<f32>,
     /// Absolute sample offset of `buf[0]`.
     start: u64,
     /// Set once the source has reported end of input or failed.
@@ -275,6 +279,7 @@ impl Tape {
             waits,
             state: Mutex::new(BufState {
                 buf: Vec::new(),
+                original: Vec::new(),
                 start: 0,
                 eof: false,
                 len: None,
@@ -337,13 +342,14 @@ impl Tape {
         if drop_to > state.start {
             let n = (drop_to - state.start) as usize;
             state.buf.drain(..n);
+            if !state.original.is_empty() { state.original.drain(..n); }
             state.start = drop_to;
         }
     }
 
     /// Copy the samples `[from, from + dst.len())` out of `state` into `dst`,
     /// truncated at the buffered frontier. Returns the count written.
-    fn copy_out(state: &BufState, from: u64, dst: &mut [f32]) -> usize {
+    fn copy_out(state: &BufState, from: u64, dst: &mut [f32], original: &mut Vec<f32>) -> usize {
         assert!(
             from >= state.start,
             "read at sample {from} behind the buffered start {}: the drop threshold passed a worker's input",
@@ -353,6 +359,9 @@ impl Tape {
         let hi = lo.saturating_add(dst.len()).min(state.buf.len());
         let got = hi - lo;
         dst[..got].copy_from_slice(&state.buf[lo..hi]);
+        if !state.original.is_empty() {
+            original.extend_from_slice(&state.original[lo..hi]);
+        }
         got
     }
 
@@ -366,6 +375,7 @@ impl Tape {
         &self,
         from: u64,
         dst: &mut [f32],
+        original: &mut Vec<f32>,
         stop: &AtomicBool,
     ) -> Result<Option<(usize, bool)>> {
         let want = dst.len() as u64;
@@ -376,13 +386,13 @@ impl Tape {
                 return Ok(None);
             }
             if state.start + state.buf.len() as u64 >= target {
-                return Ok(Some((Self::copy_out(&state, from, dst), false)));
+                return Ok(Some((Self::copy_out(&state, from, dst, original), false)));
             }
             if state.eof {
                 if let Some(message) = &state.error {
                     bail!("{message}");
                 }
-                return Ok(Some((Self::copy_out(&state, from, dst), true)));
+                return Ok(Some((Self::copy_out(&state, from, dst, original), true)));
             }
             // Not buffered yet: raise the forerunner's read target to cover us,
             // then wait for it to deliver. Because it always reads ahead of
@@ -405,6 +415,7 @@ impl Tape {
     /// taken only to append the block (or mark EOF) and wake waiting workers.
     fn forerun(&self, mut source: DecodeReader) {
         let mut scratch = vec![0.0f32; TAPE_READ_BLOCK];
+        let mut original = Vec::new();
         loop {
             // Decide how much to read, or park until demand grows (or we stop).
             let to_read = {
@@ -426,7 +437,8 @@ impl Tape {
                 }
             };
             // Read the next block with no lock held.
-            let read = source.read(&mut scratch[..to_read]);
+            original.clear();
+            let read = source.read_paired(&mut scratch[..to_read], &mut original);
             let mut state = self.state.lock().unwrap();
             Self::drop_prefix(&mut state);
             match read {
@@ -434,7 +446,11 @@ impl Tape {
                     state.eof = true;
                     state.len = Some(state.start + state.buf.len() as u64);
                 }
-                Ok(n) => state.buf.extend_from_slice(&scratch[..n]),
+                Ok(n) => {
+                    state.buf.extend_from_slice(&scratch[..n]);
+                    state.original.extend_from_slice(&original);
+                    debug_assert!(state.original.is_empty() || state.original.len() == state.buf.len());
+                }
                 // Ends the stream like EOF so waiters wake; `read_into` fails
                 // the requests that reach past it.
                 Err(error) => {
@@ -502,6 +518,7 @@ fn decode_segment(
     let mut decoder = Decoder::new(Arc::clone(spec), start_offset);
     let chunk = spec.readlen() + 4 * BLOCKSIZE;
     let mut window: Vec<f32> = Vec::new();
+    let mut original = Vec::new();
     let mut read_buffer = vec![0.0f32; chunk];
     let mut base: u64 = start_needed;
     let mut meta_sent = false;
@@ -511,12 +528,12 @@ fn decode_segment(
             return Ok(None);
         }
         let frontier = base + window.len() as u64;
-        let Some((read, final_chunk)) = tape.read_into(frontier, &mut read_buffer, stop)? else {
+        let Some((read, final_chunk)) = tape.read_into(frontier, &mut read_buffer, &mut original, stop)? else {
             return Ok(None);
         };
         window.extend_from_slice(&read_buffer[..read]);
 
-        let (consumed, fields) = decoder.decode(&window, base, final_chunk);
+        let (consumed, fields) = decoder.decode_with_original(&window, &original, base, final_chunk);
         if !meta_sent {
             if let Some(metadata) = decoder.metadata() {
                 if tx.send(WorkerMsg::Meta(metadata)).is_err() {
@@ -541,8 +558,10 @@ fn decode_segment(
         if consumed > base + window.len() as u64 {
             // The decoder skipped past everything buffered; resume at `consumed`.
             window.clear();
+            original.clear();
         } else {
             window.drain(..(consumed - base) as usize);
+            if !original.is_empty() { original.drain(..(consumed - base) as usize); }
         }
         base = consumed;
         // Publish how far this decoder has advanced; the tape drops the input

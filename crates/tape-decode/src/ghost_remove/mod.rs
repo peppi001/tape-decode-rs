@@ -487,8 +487,11 @@ impl GhostRemove {
         FFT_WORK.with(|cell| {
             let mut work = cell.borrow_mut();
             work.prepare(self);
-            let (rf, original, protection) = measure(|t| &mut t.h, || s5::preprocess(self, input, &mut work));
+            let (rf, original, mut protection) = measure(|t| &mut t.h, || s5::preprocess(self, input, &mut work));
             let edges = measure(|t| &mut t.t, || m1::detect(&original, &protection));
+            // Gate the final correction after the models have read their
+            // original, frozen evidence. Never synthesize a replacement line.
+            protection.limit_uncertain_edges(&original);
             for (index, dst) in out.chunks_mut(T_PAYLOAD).enumerate() {
                 let start = HALO - T_HALO + index * T_PAYLOAD;
                 let len = dst.len() + 2 * T_HALO;

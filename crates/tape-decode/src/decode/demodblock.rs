@@ -241,7 +241,72 @@ fn ediff1d_complex_to_begin_zero(values: &[Complex32]) -> Vec<Complex32> {
     out
 }
 
-pub(crate) fn decode_video_block(rawdata: &[f32], spec: &DecoderSpec, out: &mut VideoChannels) {
+// Measure the detector channel before any ghost correction, using the
+// identical filters and delay as the unmodified RF path.
+fn original_envelope(raw: &[f32], spec: &DecoderSpec) -> Vec<f32> {
+    let mut bins = rfft_f32(raw, spec.fft_block_r2c_f32.as_ref());
+    let n = bins.len();
+    if let Some(notch) = &spec.video_notch_filter {
+        multiply_spectrum_real(&mut bins, &notch[..n]);
+    }
+    multiply_spectrum_real(&mut bins, &spec.video_rf_filter[..n]);
+    let analytic = ifft_complex_owned_f32(
+        analytic_spectrum(&bins, BLOCKSIZE), spec.fft_block_inverse_f32.as_ref());
+    let mut rectified: Vec<f32> = analytic.iter().map(|z| z.re.abs()).collect();
+    roll(&mut rectified, 4);
+    sosfiltfilt_f32(&spec.video_env_post_filter, &rectified)
+}
+
+// Keep raw samples through a loss of carrier and taper the correction
+// outside it. The detector below still uses its exact field-relative
+// threshold. This earlier guard uses a conservative local estimate.
+fn guard_losses<'a>(filtered: &'a [f32], raw: &[f32], env: &[f32],
+                    threshold: f32, hysteresis: f32) -> std::borrow::Cow<'a, [f32]> {
+    let mut result = std::borrow::Cow::Borrowed(filtered);
+    let spans = super::dropouts::find_dropouts_rf(env, 0, env.len(),
+        threshold, hysteresis, DOD_MERGE_THRESHOLD);
+    for (lo, end) in spans {
+        let hi = end as usize;
+        if hi - lo <= DOD_MIN_LENGTH as usize { continue; }
+        let start = lo.saturating_sub(128);
+        let stop = (hi + 128).min(raw.len());
+        let dst = result.to_mut();
+        dst[start..stop].copy_from_slice(&raw[start..stop]);
+        for i in start.saturating_sub(64)..start {
+            dst[i] += (raw[i] - dst[i]) * (1.0 - (start-i) as f32 / 64.0);
+        }
+        for i in stop..(stop+64).min(raw.len()) {
+            dst[i] += (raw[i] - dst[i]) * (1.0 - (i-stop) as f32 / 64.0);
+        }
+    }
+    result
+}
+
+#[test]
+fn loss_guard_preserves_raw_samples_and_tapers_only_outside() {
+    let mut env = vec![1.0; 1024];
+    env[480..550].fill(0.01);
+    env[..32].fill(0.0);
+    env[1000..].fill(0.0);
+    let raw = vec![0.25; 1024];
+    let filtered = vec![0.5; 1024];
+    let out = guard_losses(&filtered, &raw, &env, 0.2, 1.25);
+    assert_eq!(out[0], 0.25);
+    assert_eq!(out[1023], 0.25);
+    assert_eq!(out[260], 0.5);
+    assert_eq!(out[320], 0.375);
+    assert_eq!(&out[480..550], &raw[480..550]);
+}
+
+pub(crate) fn decode_video_block(data: &[f32], original: Option<&[f32]>, spec: &DecoderSpec, out: &mut VideoChannels) {
+    let reference = original.map(|raw| original_envelope(raw, spec));
+    let guarded;
+    let rawdata = if let (Some(raw), Some(levels)) = (original, reference.as_deref()) {
+        let mean = sum_algebraic(levels) / levels.len() as f32;
+        let threshold = spec.dod_threshold_a.unwrap_or(mean * spec.dod_threshold_p);
+        guarded = guard_losses(data, raw, levels, threshold * 1.25, spec.dod_hysteresis);
+        &guarded[..]
+    } else { data };
     assert_eq!(rawdata.len(), BLOCKSIZE, "a block is decoded whole");
     // The whole RF conditioning chain works on the unique half spectrum; the
     // full (Hermitian) spectrum is only spelled out where the analytic signal
@@ -414,7 +479,7 @@ pub(crate) fn decode_video_block(rawdata: &[f32], spec: &DecoderSpec, out: &mut 
     // fused loop of per-sample pushes with their capacity checks.
     let demod_slice = slice_vec(&output_video, BLOCKCUT, BLOCKCUT_END, "demod");
     let demod_05_slice = slice_vec(&out_video05, BLOCKCUT, BLOCKCUT_END, "demod_05");
-    let envelope_slice = slice_vec(&env, BLOCKCUT, BLOCKCUT_END, "envelope");
+    let envelope_slice = slice_vec(reference.as_deref().unwrap_or(&env), BLOCKCUT, BLOCKCUT_END, "envelope");
     // The luma channels carry the recentered demod; restore the absolute-Hz
     // pedestal here, as they leave the block, so the rest of the pipeline
     // (levels, scaling, output) is unchanged. The envelope is amplitude data and

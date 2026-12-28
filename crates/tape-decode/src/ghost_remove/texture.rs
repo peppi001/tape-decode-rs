@@ -44,6 +44,53 @@ impl Protection {
         1.0 - unit(self.strength[pos])
     }
 
+    // A rise is not itself proof of a ghost. Look for an overshoot
+    // or a repeated delayed lobe, then require consistent evidence at
+    // corresponding edges on neighboring lines. The leading edge is
+    // blended back to the original RF when that evidence is weak.
+    pub(super) fn limit_uncertain_edges(&mut self, f: &[f32]) {
+        use super::s5::avg;
+        let mut edges = Vec::new();
+        for p in 80..f.len().saturating_sub(100) {
+            let slope = f[p+6] - f[p-6];
+            if slope < 0.52 || f[p+6] < 4.84 { continue; }
+            if (p-12..=p+12).any(|j| {
+                let other = f[j+6] - f[j-6];
+                other > slope || (other == slope && j < p)
+            }) { continue; }
+            let peak = avg(f, p+6, 5);
+            let low = avg(f, p+16, 8);
+            let middle = avg(f, p+28, 10);
+            let late = avg(f, p+53, 18);
+            let overshoot = unit((peak - 5.55) * 2.8);
+            let rebound = unit((middle - low - 0.26) * 4.0)
+                * unit((middle - late - 0.16) * 5.0);
+            let plateau = unit((low.min(middle) - 4.48) * 5.0);
+            let falling = unit((4.05 - (55..=91).step_by(6)
+                .map(|j| avg(f, p+j, 8)).fold(f32::INFINITY, f32::min)) * 3.0);
+            let confidence = overshoot * rebound.max(plateau * (1.0 - falling));
+            edges.push((p, confidence));
+        }
+        for &(p, own) in &edges {
+            if self.strength[p] >= 2.0 { continue; }
+            let mut votes = 0.0;
+            for row in [-3isize, -2, -1, 1, 2, 3] {
+                let Some(center) = p.checked_add_signed(row * LINE as isize) else { continue; };
+                let radius = 6 + 5 * row.unsigned_abs();
+                let j = edges.partition_point(|&(x, _)| x < center.saturating_sub(radius));
+                let best = edges[j..].iter().take_while(|&&(x, _)| x <= center + radius)
+                    .map(|&(_, weight)| weight).fold(0.0f32, f32::max);
+                votes += best;
+            }
+            let confidence = unit((votes - 1.0) / 3.0) * (0.75 + 0.25 * own);
+            if confidence >= 1.0 { continue; }
+            for (j, v) in self.strength[p-62..=p+78].iter_mut().enumerate() {
+                let taper = unit(j.min(140-j) as f32 / 44.0);
+                *v = (*v).max(1.0 + (1.0 - confidence) * taper);
+            }
+        }
+    }
+
     pub(super) fn restore(&self, input: &[f32], out: &mut [f32], start: usize) {
         for (i, dst) in out.iter_mut().enumerate() {
             let gain = unit(self.strength[start + i] - 1.0);
@@ -491,6 +538,29 @@ mod tests {
         guard.restore(&input, &mut split[..32], p);
         guard.restore(&input, &mut split[32..], p+32);
         assert_eq!(out, split);
+    }
+
+    #[test]
+    fn weak_edges_retain_raw_rf_but_supported_overshoots_are_corrected() {
+        let mut f = vec![4.10; LINE * 11];
+        let p = 5 * LINE + 1100;
+        for row in 1..10 {
+            let x = row * LINE + 1100;
+            f[x+3..x+12].fill(5.15);
+            f[x+6] = 5.22;
+            f[x+12..x+100].fill(4.78);
+        }
+        let mut protection = Protection { strength: vec![0.0; f.len()], ..Default::default() };
+        protection.limit_uncertain_edges(&f);
+        assert_eq!(protection.strength[p], 2.0);
+        for row in 1..10 {
+            let x = row * LINE + 1100;
+            f[x+3..x+12].fill(6.10);
+            f[x+6] = 6.15;
+        }
+        protection.strength.fill(0.0);
+        protection.limit_uncertain_edges(&f);
+        assert_eq!(protection.strength[p], 0.0);
     }
 
     #[test]

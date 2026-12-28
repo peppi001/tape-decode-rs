@@ -69,6 +69,7 @@ pub struct FilteredSource {
     next: Vec<f32>,
     prefetched: Option<Result<usize>>,
     ready: Vec<f32>,
+    original: Vec<f32>,
     cursor: usize,
     position: u64,
     eof: bool,
@@ -85,6 +86,7 @@ impl FilteredSource {
             next: Vec::new(),
             prefetched: None,
             ready: Vec::new(),
+            original: Vec::new(),
             cursor: 0,
             position: 0,
             eof: false,
@@ -119,6 +121,8 @@ impl FilteredSource {
             return Ok(false);
         }
         self.ready.resize(n, 0.0);
+        self.original.clear();
+        self.original.extend_from_slice(&self.raw[HALO..HALO+n]);
         // A pipe could block waiting for a future batch. Keep synchronous
         // reads there, and whenever we lack a complete right halo at EOF.
         let overlap = available == self.batch + HALO && self.source.is_seekable();
@@ -203,6 +207,10 @@ impl FilteredSource {
 
 impl SampleSource for FilteredSource {
     fn read(&mut self, out: &mut [f32]) -> Result<usize> {
+        self.read_paired(out, &mut Vec::new())
+    }
+
+    fn read_paired(&mut self, out: &mut [f32], raw: &mut Vec<f32>) -> Result<usize> {
         let mut done = 0;
         while done < out.len() {
             if self.cursor == self.ready.len() && !self.refill()? {
@@ -210,6 +218,7 @@ impl SampleSource for FilteredSource {
             }
             let n = (self.ready.len() - self.cursor).min(out.len() - done);
             out[done..done + n].copy_from_slice(&self.ready[self.cursor..self.cursor + n]);
+            raw.extend_from_slice(&self.original[self.cursor..self.cursor + n]);
             done += n;
             self.cursor += n;
         }
@@ -313,6 +322,14 @@ mod tests {
         assert_eq!(pipeline.read(&mut actual).unwrap(), n);
         assert_eq!(actual, expected);
         assert!(serial.prefetched.is_none());
+        pipeline.seek_samples(23).unwrap();
+        let mut raw = Vec::new();
+        pipeline.read_paired(&mut actual[..41], &mut raw).unwrap();
+        pipeline.read_paired(&mut actual[41..], &mut raw).unwrap();
+        assert_eq!(raw.len(), n - 23);
+        for (i, &v) in raw.iter().enumerate() {
+            assert_eq!(v, (((i + 23) % 1237) as f32 * 0.64).sin() * 0.12);
+        }
     }
 
     #[test]
