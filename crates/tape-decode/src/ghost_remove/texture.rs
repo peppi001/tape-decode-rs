@@ -92,10 +92,14 @@ fn profiles(f: &[f32], peaks: &[usize]) -> Vec<Profile> {
             || f[pos+6] <= f[pos-6] { return None; }
         let trough = avg(f, pos+16, 8);
         let rebound = avg(f, pos+27, 10);
+        let background = avg(f, pos+55, 24);
+        // A narrow highlight can undershoot and then simply return to the
+        // background. Count a second lobe only if it rises above that level.
         let ringing = unit((4.19 - trough) * 8.0)
             * unit((rebound - trough - 0.12) * 6.0)
+            * unit((rebound - background - 0.12) * 8.0)
             * unit((4.46 - avg(f, pos-27, 24)) * 10.0)
-            * unit((4.54 - avg(f, pos+55, 24)) * 8.0);
+            * unit((4.54 - background) * 8.0);
         let wide = unit((avg(f, pos+16, 13) - 4.43) * 5.0);
         // As the strip narrows, a short fixed window can straddle the
         // falling edge. Integrated FM is less sensitive to peak timing.
@@ -282,6 +286,20 @@ mod tests {
         assert!(partial > 0.0 && partial < 1.0);
         for v in &mut profiles { v.area = 0.4; }
         assert_eq!(track_gain(&profiles, p), 1.0);
+    }
+
+    #[test]
+    fn narrow_highlight_with_undershoot_returns_to_background() {
+        let mut f = vec![4.20; 15 * LINE];
+        let p = 7 * LINE + 1200;
+        for row in 1..14 {
+            let x = row * LINE + 1200;
+            f[x+3..x+12].fill(5.55);
+            f[x+6] = 6.05;
+            f[x+12..x+20].fill(3.55);
+            f[x+22..x+32].fill(4.26);
+        }
+        assert_eq!(analyze(&f).strength[p], 2.0);
     }
 
     #[test]
