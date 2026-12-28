@@ -10,9 +10,36 @@ const FADE: usize = 64;
 pub(super) struct Protection {
     // 0: full chain, 1: H/Z/T only, 2: original RF.
     strength: Vec<f32>,
+    tails: Vec<(usize, f32)>,
+    corrections: Vec<(usize, [f32; 60])>,
 }
 
 impl Protection {
+    // At 40 MS/s the residual after an isolated short highlight has a
+    // damped second lobe. Rotate only the original RF following the peak.
+    // These Gaussian weights were fitted to the PAL VHS impulse response.
+    pub(super) fn prepare_tails(&mut self, re: &[f32], im: &[f32]) {
+        const WEIGHTS: [f32; 10] = [
+            0.048, -0.141, 0.128, 0.287, -0.128, -0.096, 0.263, -0.125, -0.045, 0.065,
+        ];
+        static TABLE: std::sync::OnceLock<[f32; 60]> = std::sync::OnceLock::new();
+        let phase = TABLE.get_or_init(|| std::array::from_fn(|j| {
+            WEIGHTS.iter().enumerate().map(|(k, w)| {
+                let t = (j as f32 - 7.0 - 5.0 * k as f32) / 3.6;
+                -w * (-0.5 * t * t).exp()
+            }).sum()
+        }));
+        for (p, gain) in self.tails.drain(..) {
+            let start = p + 12;
+            let delta = std::array::from_fn(|j| {
+                let (sin, cos) = (gain * phase[j]).sin_cos();
+                let i = start + j;
+                ((cos - 1.0) * re[i] - sin * im[i]) / 32768.0
+            });
+            self.corrections.push((start, delta));
+        }
+    }
+
     pub(super) fn model_gain(&self, pos: usize) -> f32 {
         1.0 - unit(self.strength[pos])
     }
@@ -25,6 +52,19 @@ impl Protection {
                 *dst = if gain == 1.0 { x } else {
                     ((*dst + gain * (x - *dst)) * 32768.0).round_ties_even() / 32768.0
                 };
+            }
+        }
+        // Split a pulse at payload boundaries without wrapping its tail.
+        for (pos, delta) in &self.corrections {
+            let lo = start.max(*pos);
+            let hi = (start + out.len()).min(*pos + delta.len());
+            for i in lo..hi {
+                let gain = unit(self.strength[i] - 1.0);
+                let dst = &mut out[i - start];
+                let sample = *dst + gain * delta[i - *pos];
+                if (-1.0..=32767.0/32768.0).contains(&sample) {
+                    *dst = (sample * 32768.0).round_ties_even() / 32768.0;
+                }
             }
         }
     }
@@ -134,7 +174,8 @@ fn track_gain(profiles: &[Profile], p: usize) -> f32 {
 // A narrow highlight may persist for many lines without ever widening.
 // Protect the measured RF pulse and the tail of its phase correction.
 // Count distinct neighboring lines, never multiple peaks on one line.
-fn protect_narrow_tracks(f: &[f32], peaks: &[usize], strength: &mut [f32]) {
+fn protect_narrow_tracks(f: &[f32], peaks: &[usize], strength: &mut [f32],
+                         tails: &mut Vec<(usize, f32)>) {
     use super::s5::avg;
     let tracks: Vec<usize> = peaks.iter().copied().filter(|&p| {
         p >= 80 && p + 176 < f.len()
@@ -157,7 +198,17 @@ fn protect_narrow_tracks(f: &[f32], peaks: &[usize], strength: &mut [f32]) {
             if count == 2 { break; }
         }
         if count < 2 { continue; }
-        preserve_track(strength, p, track_gain(&evidence, p));
+        let gain = track_gain(&evidence, p);
+        preserve_track(strength, p, gain);
+        // Keep the peak intact. Require repeated post-peak oscillations
+        // and reject another strong transition inside the tail window.
+        if gain > 0.5 {
+            let j = peaks.partition_point(|&x| x <= p + 20);
+            if !peaks.get(j).is_some_and(|&x| x <= p + 76) {
+                let echo = tail_support(f, &tracks, p);
+                if echo > 0.0 { tails.push((p, echo)); }
+            }
+        }
         // FM can briefly collapse on a steep edge. Bridge one missing
         // detection only between aligned pulses, and only if a collapse
         // is actually present. Keep the samples from this line.
@@ -171,6 +222,21 @@ fn protect_narrow_tracks(f: &[f32], peaks: &[usize], strength: &mut [f32]) {
             }
         }
     }
+}
+
+fn tail_support(f: &[f32], tracks: &[usize], p: usize) -> f32 {
+    use super::s5::avg;
+    let mut support = 0.0;
+    for row in -3isize..=3 {
+        let Some(center) = p.checked_add_signed(row * LINE as isize) else { continue; };
+        let radius = 6 + 6 * row.unsigned_abs();
+        let j = tracks.partition_point(|&x| x < center.saturating_sub(radius));
+        let Some(&q) = tracks.get(j).filter(|&&x| x <= center + radius) else { continue; };
+        let dip = avg(f, q+36, 6);
+        let lobes = (avg(f, q+27, 6) + avg(f, q+46, 6)) * 0.5;
+        support += unit((lobes - dip - 0.045) * 8.0) * unit((4.12 - avg(f, q+16, 8)) * 5.0);
+    }
+    unit((support - 1.5) / 2.0)
 }
 
 fn preserve_track(strength: &mut [f32], p: usize, gain: f32) {
@@ -244,8 +310,9 @@ pub(super) fn analyze(f: &[f32]) -> Protection {
         }
     }
     protect_crossings(f, &peaks, &mut strength);
-    protect_narrow_tracks(f, &peaks, &mut strength);
-    Protection { strength }
+    let mut tails = Vec::new();
+    protect_narrow_tracks(f, &peaks, &mut strength, &mut tails);
+    Protection { strength, tails, corrections: Vec::new() }
 }
 
 #[cfg(test)]
@@ -300,6 +367,35 @@ mod tests {
             f[x+22..x+32].fill(4.26);
         }
         assert_eq!(analyze(&f).strength[p], 2.0);
+    }
+
+    #[test]
+    fn residual_tail_requires_repetition_and_preserves_peak() {
+        let mut f = vec![4.20; 15 * LINE];
+        let p = 7 * LINE + 1200;
+        for row in 1..14 {
+            let x = row * LINE + 1200;
+            f[x+3..x+12].fill(5.55);
+            f[x+6] = 6.05;
+            f[x+12..x+20].fill(3.55);
+        }
+        f[p+33..p+39].fill(3.88);
+        assert!(analyze(&f).tails.is_empty());
+        for row in 1..14 {
+            let x = row * LINE + 1200;
+            f[x+33..x+39].fill(3.88);
+        }
+        let mut guard = analyze(&f);
+        guard.prepare_tails(&vec![0.0; f.len()], &vec![5000.0; f.len()]);
+        let input = vec![0.0; f.len()];
+        let mut out = [0.0; 90];
+        guard.restore(&input, &mut out, p);
+        assert_eq!(&out[..12], &[0.0; 12]);
+        assert!(out[34].abs() > 0.01);
+        let mut split = [0.0; 90];
+        guard.restore(&input, &mut split[..32], p);
+        guard.restore(&input, &mut split[32..], p+32);
+        assert_eq!(out, split);
     }
 
     #[test]

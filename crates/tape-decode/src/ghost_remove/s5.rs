@@ -287,7 +287,8 @@ pub(super) fn preprocess(plan: &GhostRemove, input: &[f32], fft: &mut Workspace)
         trace.f.extend_from_slice(&f[range.clone()]);
         h.extend_from_slice(&block[range]);
     }
-    let protection = super::texture::analyze(&trace.f);
+    let mut protection = super::texture::analyze(&trace.f);
+    protection.prepare_tails(&trace.re, &trace.im);
     let phase = trace.phase();
     for (i, v) in h.iter_mut().enumerate() {
         let rotation = phase[i] * protection.model_gain(i);
