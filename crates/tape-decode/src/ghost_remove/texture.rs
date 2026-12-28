@@ -245,6 +245,52 @@ fn preserve_track(strength: &mut [f32], p: usize, gain: f32) {
     }
 }
 
+// A thin rim can separate two different dark levels. In that case the
+// rebound alone is ambiguous. Follow a single slope over nine PAL lines
+// and require a persistent background step, unlike a repeated echo.
+fn protect_rims(f: &[f32], peaks: &[usize], strength: &mut [f32]) {
+    use super::s5::avg;
+    let candidates: Vec<_> = peaks.iter().copied().filter(|&p| {
+        if p < 64 || p + 96 >= f.len() || f[p+6] < 5.34
+            || f[p+6] - f[p-6] < 1.03 || avg(f, p+6, 9) < 5.04 {
+            return false;
+        }
+        let before = avg(f, p-27, 24);
+        let after = avg(f, p+55, 24);
+        (3.98..4.38).contains(&before) && (3.78..4.22).contains(&after)
+            && before - after > 0.015 && avg(f, p+17, 14) < 4.65
+    }).collect();
+    if candidates.len() < 5 { return; }
+    for &p in &candidates {
+        let mut support = 0.0f32;
+        for slope in -7isize..=7 {
+            let mut sides = [0usize; 2];
+            let mut score = 0.0;
+            for row in -4isize..=4 {
+                let Some(center) = p.checked_add_signed(row * (LINE as isize + slope))
+                    else { continue; };
+                let j = candidates.partition_point(|&x| x < center.saturating_sub(5));
+                let Some(&q) = candidates.get(j).filter(|&&x| x <= center + 5)
+                    else { continue; };
+                let step = avg(f, q-27, 24) - avg(f, q+55, 24);
+                score += unit((step - 0.025) * 20.0);
+                if row != 0 { sides[usize::from(row > 0)] += 1; }
+            }
+            if sides[0] > 0 && sides[1] > 0 {
+                support = support.max(unit((score - 3.0) / 2.0));
+                if support >= 1.0 { break; }
+            }
+        }
+        // Restore only the measured local pulse. Do not copy RF across
+        // lines or disable the existing correction along the entire tail.
+        if support > 0.0 {
+            for (j, v) in strength[p-52..=p+76].iter_mut().enumerate() {
+                *v = (*v).max(2.0 * support * unit(j.min(128-j) as f32 / 40.0));
+            }
+        }
+    }
+}
+
 pub(super) fn analyze(f: &[f32]) -> Protection {
     let n = f.len();
     let mut peaks = Vec::new();
@@ -310,6 +356,7 @@ pub(super) fn analyze(f: &[f32]) -> Protection {
         }
     }
     protect_crossings(f, &peaks, &mut strength);
+    protect_rims(f, &peaks, &mut strength);
     let mut tails = Vec::new();
     protect_narrow_tracks(f, &peaks, &mut strength, &mut tails);
     Protection { strength, tails, corrections: Vec::new() }
@@ -396,6 +443,29 @@ mod tests {
         guard.restore(&input, &mut split[..32], p);
         guard.restore(&input, &mut split[32..], p+32);
         assert_eq!(out, split);
+    }
+
+    #[test]
+    fn sloping_rim_requires_a_persistent_step_and_a_local_pulse() {
+        let mut f = vec![4.16; 15 * LINE];
+        let stride = LINE - 3;
+        let p = 7 * stride + 1200;
+        for row in 1..14 {
+            let x = row * stride + 1200;
+            f[x+3..x+12].fill(5.58);
+            f[x+6] = 5.95;
+            f[x+12..x+20].fill(3.78);
+            f[x+22..x+32].fill(4.62);
+        }
+        f[p+43..p+67].fill(4.01);
+        assert_eq!(analyze(&f).strength[p], 0.0);
+        for row in 1..14 {
+            let x = row * stride + 1200;
+            f[x+43..x+67].fill(4.01);
+        }
+        assert_eq!(analyze(&f).strength[p], 2.0);
+        f[p..p+40].fill(4.16);
+        assert_eq!(analyze(&f).strength[p], 0.0);
     }
 
     #[test]
