@@ -72,7 +72,14 @@ impl Protection {
             edges.push((p, confidence));
         }
         for &(p, own) in &edges {
-            if self.strength[p] >= 2.0 { continue; }
+            // A narrow bright stroke may return to dark RF before the
+            // correction has settled. Releasing at +34..+78 samples can
+            // expose a different fraction of that correction on each line.
+            // Keep the entire unsettled tail only on ambiguous dark returns.
+            let dark_return = unit((4.48 - avg(f, p+73, 16)) * 6.0)
+                * unit((4.68 - avg(f, p+16, 8)) * 5.0);
+            let edge_protected = self.strength[p] >= 2.0;
+            if edge_protected && dark_return == 0.0 { continue; }
             let mut votes = 0.0;
             for row in [-3isize, -2, -1, 1, 2, 3] {
                 let Some(center) = p.checked_add_signed(row * LINE as isize) else { continue; };
@@ -84,6 +91,22 @@ impl Protection {
             }
             let confidence = unit((votes - 1.0) / 3.0) * (0.75 + 0.25 * own);
             if confidence >= 1.0 { continue; }
+            if dark_return > 0.0 {
+                let amount = dark_return * (1.0 - confidence);
+                // Blend the original RF back in, with no cross-line sample
+                // copying. Stop the fully protected interval before another
+                // strong rising edge and fade out over 48 RF samples.
+                let next = edges.partition_point(|&(x, _)| x < p + 48);
+                let end = edges[next..].iter().take_while(|&&(x, _)| x < p + 160)
+                    .find(|&&(_, weight)| weight > 0.75)
+                    .map_or(160, |&(x, _)| x - p);
+                let stop = (p + end).min(f.len());
+                for (j, v) in self.strength[p..stop].iter_mut().enumerate() {
+                    let t = unit((end-j) as f32 / 48.0).min(unit(j as f32 / 26.0));
+                    *v = (*v).max(1.0 + amount * t * t * (3.0 - 2.0*t));
+                }
+            }
+            if edge_protected { continue; }
             for (j, v) in self.strength[p-62..=p+78].iter_mut().enumerate() {
                 let taper = unit(j.min(140-j) as f32 / 44.0);
                 *v = (*v).max(1.0 + (1.0 - confidence) * taper);
@@ -538,6 +561,28 @@ mod tests {
         guard.restore(&input, &mut split[..32], p);
         guard.restore(&input, &mut split[32..], p+32);
         assert_eq!(out, split);
+    }
+
+    #[test]
+    fn ambiguous_dark_return_keeps_its_own_samples_through_the_tail() {
+        let mut f = vec![4.16; LINE * 11];
+        for row in 1..10 {
+            let x = row * (LINE - 2) + 1100;
+            f[x+3..x+12].fill(5.42);
+            f[x+6] = 5.53;
+            f[x+23..x+35].fill(4.65);
+        }
+        let p = 5 * (LINE - 2) + 1100;
+        let mut protection = Protection { strength: vec![0.0; f.len()], ..Default::default() };
+        protection.strength[p] = 2.0;
+        protection.limit_uncertain_edges(&f);
+        let mut input = vec![0.0; f.len()];
+        input[p+68] = 0.125;
+        let mut output = [0.25; 180];
+        protection.restore(&input, &mut output, p);
+        assert_eq!(&output[40..110], &input[p+40..p+110]);
+        assert!(output[136] > 0.0 && output[136] < 0.25);
+        assert_eq!(output[160], 0.25);
     }
 
     #[test]
