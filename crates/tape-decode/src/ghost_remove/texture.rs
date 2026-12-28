@@ -305,7 +305,20 @@ fn protect_bright_bands(f: &[f32], peaks: &[usize], strength: &mut [f32]) {
         if p < 64 || p + 80 >= f.len() || f[p+6] <= f[p-6]
             || avg(f, p-7, 8) > 4.12 || avg(f, p+16, 10) < 4.66
             || avg(f, p+31, 14) < 4.58 { return false; }
-        (43..=66).step_by(3).any(|j| avg(f, p+j, 7) < 3.65)
+        if (43..=66).step_by(3).any(|j| avg(f, p+j, 7) < 3.65) {
+            return true;
+        }
+        // A curved band may widen across scan lines. Accept a later
+        // falling edge only while the original bright plateau continues.
+        // Leave the protected leading-edge window unchanged.
+        if p + 120 >= f.len() || avg(f, p+48, 18) < 4.32 {
+            return false;
+        }
+        if (67..=73).step_by(3).any(|j| avg(f, p+j, 7) < 3.58) {
+            return true;
+        }
+        (63..=75).step_by(3).any(|j| avg(f, p+j, 9) >= 4.30)
+            && (76..=116).step_by(3).any(|j| avg(f, p+j, 7) < 3.58)
     }).collect();
     if bands.len() < 4 { return; }
     for &p in &bands {
@@ -478,6 +491,32 @@ mod tests {
         guard.restore(&input, &mut split[..32], p);
         guard.restore(&input, &mut split[32..], p+32);
         assert_eq!(out, split);
+    }
+
+    #[test]
+    fn curved_band_tracks_width_without_following_a_detached_dip() {
+        let mut f = vec![4.15; 13 * LINE];
+        let mut peaks = Vec::new();
+        for row in 1usize..12 {
+            let x = row * LINE + 1100 + row.abs_diff(6) * 5;
+            peaks.push(x);
+            f[x-12..x].fill(3.92);
+            f[x+3..x+12].fill(6.0);
+            f[x+12..x+58].fill(4.82);
+            let end = x + 76 + row.abs_diff(6) * 5;
+            f[end..end+12].fill(3.40);
+        }
+        let mut strength = vec![0.0; f.len()];
+        protect_bright_bands(&f, &peaks, &mut strength);
+        assert!(peaks.iter().all(|&x| strength[x] == 0.0));
+        for (i, &x) in peaks.iter().enumerate() {
+            f[x+58..x+76+i.abs_diff(5)*5].fill(4.72);
+        }
+        protect_bright_bands(&f, &peaks, &mut strength);
+        for &x in &peaks[2..9] {
+            assert_eq!(strength[x], 2.0);
+            assert_eq!(strength[x+64], 0.0);
+        }
     }
 
     #[test]
