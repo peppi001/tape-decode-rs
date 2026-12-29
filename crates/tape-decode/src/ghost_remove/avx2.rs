@@ -113,28 +113,32 @@ pub(super) unsafe fn frequency(re: &[f32], im: &[f32], out: &mut [f32], pad: usi
 }
 
 
-// Test eight possible rising slopes at once. Set bits are visited in order.
-// A flat maximum is resolved by the same scalar routine as the fallback.
+// A single slope scan covers both polarities. For a negative slope
+// reflect the previous value before testing whether its magnitude grew.
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn collect(f: &[f32], sign: f32, peaks: &mut Vec<(f32, usize)>) -> usize {
+pub(super) unsafe fn collect(f: &[f32], bins: &mut [Vec<(f32,usize)>;2]) -> usize {
     assert!(f.len() > 400);
     let mut i = 151;
-    let polarity = _mm256_set1_ps(sign);
+    let sign_bit = _mm256_set1_ps(-0.0);
     while i+8 <= f.len()-210 {
-        // SAFETY: reads cover i-7 through i+13 within a checked N-sample slice.
+        // SAFETY: reads cover i-7 through i+13 within the checked slice.
         let slope = |j: usize| unsafe {
-            let a = _mm256_loadu_ps(f.as_ptr().add(j+6));
-            let b = _mm256_loadu_ps(f.as_ptr().add(j-6));
-            _mm256_mul_ps(_mm256_sub_ps(a,b), polarity)
+            _mm256_sub_ps(_mm256_loadu_ps(f.as_ptr().add(j+6)),
+                          _mm256_loadu_ps(f.as_ptr().add(j-6)))
         };
-        let h = slope(i);
-        let high = _mm256_cmp_ps::<_CMP_GE_OQ>(h, _mm256_set1_ps(0.78));
-        let rising = _mm256_cmp_ps::<_CMP_GT_OQ>(h, slope(i-1));
-        let mut bits = _mm256_movemask_ps(_mm256_and_ps(high, rising)) as u32;
-        while bits != 0 {
-            let j = i + bits.trailing_zeros() as usize;
-            record_peak(f, sign, j, sign*(f[j+6]-f[j-6]), peaks);
-            bits &= bits-1;
+        let v = slope(i);
+        let h = _mm256_andnot_ps(sign_bit,v);
+        let high = _mm256_cmp_ps::<_CMP_GE_OQ>(h,_mm256_set1_ps(0.78));
+        if _mm256_movemask_ps(high) != 0 {
+            let prev = _mm256_xor_ps(slope(i-1),_mm256_and_ps(sign_bit,v));
+            let rise = _mm256_cmp_ps::<_CMP_GT_OQ>(h,prev);
+            let mut mask = _mm256_movemask_ps(_mm256_and_ps(high,rise)) as u32;
+            while mask != 0 {
+                let j = i+mask.trailing_zeros() as usize;
+                let x = f[j+6]-f[j-6];
+                record_peak(f,x.signum(),j,x.abs(),&mut bins[(x > 0.0) as usize]);
+                mask &= mask-1;
+            }
         }
         i += 8;
     }
@@ -364,13 +368,14 @@ fn vector_finish_preserves_ties_and_clipping() {
 // samples in adjacent lanes. The full-transform path stays with realfft.
 use super::{C, SMALL};
 const HALF: usize = SMALL/2;
-pub(super) struct PackedInverse {
+pub(super) struct PackedFft {
     fft: std::sync::Arc<dyn rustfft::Fft<f32>>,
+    analysis: std::sync::Arc<dyn rustfft::Fft<f32>>,
     factors: Vec<C>,
 }
 
-impl PackedInverse {
-    pub(super) fn checked(reference: &dyn realfft::ComplexToReal<f32>) -> Option<Self> {
+impl PackedFft {
+    pub(super) fn checked(forward: &dyn realfft::RealToComplex<f32>, reference: &dyn realfft::ComplexToReal<f32>) -> Option<Self> {
         if !is_x86_feature_detected!("avx2") { return None; }
         let fft = rustfft::FftPlanner::<f32>::new().plan_fft_inverse(HALF);
         if fft.get_outofplace_scratch_len() > reference.get_scratch_len() {
@@ -380,13 +385,25 @@ impl PackedInverse {
             let angle = k as f64 * (std::f64::consts::TAU / SMALL as f64);
             C::new(angle.cos() as f32,angle.sin() as f32)
         }).collect();
-        let plan = Self { fft, factors };
+        let analysis = rustfft::FftPlanner::<f32>::new().plan_fft_forward(HALF);
+        if analysis.get_outofplace_scratch_len() > forward.get_scratch_len() { return None; }
+        let plan = Self { fft, analysis, factors };
         // Require the same output on the installed FFT backend before use.
         let mut seed = 41_u32;
         let mut random = || {
             seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
             (seed as i32 as f32) / 2147483648.0
         };
+        let mut raw = (0..SMALL).map(|_| random()).collect::<Vec<_>>();
+        let mut expected_bins = forward.make_output_vec();
+        let mut got_bins = forward.make_output_vec();
+        forward.process(&mut raw.clone(),&mut expected_bins).ok()?;
+        // SAFETY: both lengths come from the same checked transform size.
+        unsafe { plan.forward(&mut raw,&mut got_bins,&mut forward.make_scratch_vec()) };
+        if !expected_bins.iter().zip(got_bins).all(|(a,b)|
+            a.re.to_bits()==b.re.to_bits() && a.im.to_bits()==b.im.to_bits()) {
+            return None;
+        }
         let mut bins = || (0..=HALF).map(|i| {
             C::new(random(),if i == 0 || i == HALF { 0.0 } else { random() })
         }).collect::<Vec<_>>();
@@ -400,6 +417,56 @@ impl PackedInverse {
         // SAFETY: AVX2 and transform sizes checked above.
         unsafe { plan.apply(&x,&k,&mut p,&mut got,&mut scratch) };
         expected.iter().zip(got).all(|(a,b)| a.to_bits()==b.to_bits()).then_some(plan)
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn forward(&self, x: &mut [f32], bins: &mut [C], scratch: &mut [C]) {
+        assert_eq!((x.len(),bins.len()), (SMALL,HALF+1));
+        // SAFETY: each adjacent f32 pair is a single repr(C) Complex32.
+        let pairs = unsafe { std::slice::from_raw_parts_mut(x.as_mut_ptr().cast::<C>(),HALF) };
+        self.analysis.process_outofplace_with_scratch(pairs,&mut bins[..HALF],scratch);
+        let dc = bins[0];
+        bins[0] = C::new(dc.re+dc.im,0.0);
+        bins[HALF] = C::new(dc.re-dc.im,0.0);
+        bins[HALF/2].im = -bins[HALF/2].im;
+        let reverse = |v| _mm256_castpd_ps(_mm256_permute4x64_pd::<0x1b>(_mm256_castps_pd(v)));
+        let flip = _mm256_setr_ps(0.,-0.,0.,-0.,0.,-0.,0.,-0.);
+        let half = _mm256_set1_ps(0.5);
+        let mut i = 1;
+        while i+4 <= HALF/2 {
+            let j = HALF-i-3;
+            // SAFETY: the two four-bin ranges are disjoint, excluding
+            // DC, the middle bin, and Nyquist. Each factor is one pair.
+            unsafe {
+                let lo = bins.as_mut_ptr().add(i).cast::<f32>();
+                let hi = bins.as_mut_ptr().add(j).cast::<f32>();
+                let a = _mm256_loadu_ps(lo);
+                let b = reverse(_mm256_loadu_ps(hi));
+                let sum = _mm256_add_ps(a,b);
+                let dif = _mm256_sub_ps(a,b);
+                let base = _mm256_mul_ps(_mm256_blend_ps::<0xaa>(sum,dif),half);
+                let side = _mm256_blend_ps::<0xaa>(dif,sum);
+                let w = _mm256_mul_ps(_mm256_loadu_ps(self.factors.as_ptr().add(i).cast()),half);
+                let rot = _mm256_sub_ps(
+                    _mm256_mul_ps(_mm256_permute_ps::<0xb1>(side),
+                                  _mm256_xor_ps(_mm256_moveldup_ps(w),flip)),
+                    _mm256_mul_ps(side,_mm256_movehdup_ps(w)));
+                _mm256_storeu_ps(lo,_mm256_add_ps(base,rot));
+                _mm256_storeu_ps(hi,reverse(_mm256_xor_ps(_mm256_sub_ps(base,rot),flip)));
+            }
+            i += 4;
+        }
+        while i < HALF/2 {
+            let j = HALF-i;
+            let s = bins[i]+bins[j];
+            let d = bins[i]-bins[j];
+            let w = self.factors[i]*0.5;
+            let u = s.im*w.re-d.re*w.im;
+            let v = -s.im*w.im-d.re*w.re;
+            bins[i] = C::new(s.re*0.5+u,d.im*0.5+v);
+            bins[j] = C::new(s.re*0.5-u,v-d.im*0.5);
+            i += 1;
+        }
     }
 
     #[target_feature(enable = "avx2")]
@@ -475,10 +542,11 @@ impl PackedInverse {
 }
 
 #[test]
-fn packed_inverse_matches_real_fft() {
+fn packed_transforms_match_real_fft() {
     if !is_x86_feature_detected!("avx2") { return; }
     let reference = realfft::RealFftPlanner::<f32>::new().plan_fft_inverse(SMALL);
-    assert!(PackedInverse::checked(&*reference).is_some());
+    let forward = realfft::RealFftPlanner::<f32>::new().plan_fft_forward(SMALL);
+    assert!(PackedFft::checked(&*forward,&*reference).is_some());
 }
 
 #[test]
@@ -505,5 +573,25 @@ fn carrier_angles_preserve_reference_rounding() {
             }
             assert_eq!(got, reference);
         }
+    }
+}
+
+#[test]
+fn combined_peaks_match_separate_scans() {
+    if !is_x86_feature_detected!("avx2") { return; }
+    let f: Vec<f32> = (0..2050).map(|i| ((i*37%97)/16) as f32 * 0.4).collect();
+    let mut bins = [Vec::new(),Vec::new()];
+    // SAFETY: AVX2 checked above, input exceeds the minimum length.
+    let end = unsafe { collect(&f,&mut bins) };
+    for (slot,sign) in [-1.0f32,1.0].into_iter().enumerate() {
+        let mut expected = Vec::new();
+        for i in 151..end {
+            let h = sign*(f[i+6]-f[i-6]);
+            if h >= 0.78 && h > sign*(f[i+5]-f[i-7]) {
+                record_peak(&f,sign,i,h,&mut expected);
+            }
+        }
+        assert!(!expected.is_empty());
+        assert_eq!(bins[slot],expected);
     }
 }

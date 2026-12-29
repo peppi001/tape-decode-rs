@@ -36,7 +36,7 @@ pub struct GhostTiming {
 
 pub struct GhostRemove {
     #[cfg(target_arch = "x86_64")]
-    packed: Option<avx2::PackedInverse>,
+    packed: Option<avx2::PackedFft>,
     forward: Arc<dyn RealToComplex<f32>>,
     inverse: Arc<dyn ComplexToReal<f32>>,
     real: Vec<C>,
@@ -72,7 +72,7 @@ impl GhostRemove {
         Self {
             #[cfg(target_arch = "x86_64")]
             packed: if fast && is_x86_feature_detected!("avx2") {
-                avx2::PackedInverse::checked(&*inverse)
+                avx2::PackedFft::checked(&*forward,&*inverse)
             } else { None },
             real: response(&REAL),
             imag: response(&IMAG),
@@ -149,7 +149,7 @@ struct PhaseBuffers {
     u: Vec<f32>,
     f: Vec<f32>,
     pulse: Vec<f32>,
-    peaks: Vec<(f32, usize)>,
+    peaks: [Vec<(f32, usize)>; 2],
     used: Vec<bool>,
 }
 
@@ -166,7 +166,7 @@ impl Workspace {
             original: signal(),
             phase: PhaseBuffers {
                 d: signal(), u: signal(), f: signal(), pulse: signal(),
-                peaks: Vec::new(), used: vec![false; len],
+                peaks: [Vec::new(), Vec::new()], used: vec![false; len],
             },
             tile: vec![0.0; SMALL],
             spectrum: filter.forward.make_output_vec(),
@@ -180,24 +180,26 @@ thread_local! {
     static WORK: RefCell<Option<Workspace>> = const { RefCell::new(None) };
 }
 
-fn events(f: &[f32], angle: &mut [f32], peaks: &mut Vec<(f32, usize)>, used: &mut [bool]) {
+fn events(f: &[f32], angle: &mut [f32], bins: &mut [Vec<(f32,usize)>; 2], used: &mut [bool]) {
     angle.fill(0.0);
-    for sign in [-1.0, 1.0] {
-        let slope = |i: usize| sign * (f[i+6]-f[i-6]);
-        peaks.clear();
-        let mut i = 151;
-        #[cfg(target_arch = "x86_64")]
-        if is_x86_feature_detected!("avx2") {
-            // SAFETY: checked at runtime. The helper validates the slice size.
-            i = unsafe { avx2::collect(f, sign, peaks) };
+    for peaks in bins.iter_mut() { peaks.clear(); }
+    let mut i = 151;
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: CPU feature checked here, slice bounds checked in collect.
+        i = unsafe { avx2::collect(f,bins) };
+    }
+    while i < f.len()-210 {
+        let v = f[i+6]-f[i-6];
+        let sign = v.signum();
+        if v.abs() >= 0.78 && v.abs() > sign*(f[i+5]-f[i-7]) {
+            record_peak(f,sign,i,v.abs(),&mut bins[(v > 0.0) as usize]);
         }
-        while i < f.len()-210 {
-            let h = slope(i);
-            if h >= 0.78 && h > slope(i-1) {
-                record_peak(f, sign, i, h, peaks);
-            }
-            i += 1;
-        }
+        i += 1;
+    }
+    // Preserve V5.1's falling-then-rising order for overlapping pulses.
+    for (sign,peaks) in [-1.0,1.0].into_iter().zip(bins.iter_mut()) {
+        if peaks.is_empty() { continue; }
         // Stronger peaks take priority within 35 samples for each polarity.
         peaks.sort_unstable_by(|a,b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
         used.fill(false);
@@ -385,7 +387,15 @@ impl GhostRemove {
             } else {
                 tile.copy_from_slice(x);
             }
-            self.forward.process_with_scratch(tile, spectrum, scratch)?;
+            #[cfg(target_arch = "x86_64")]
+            if let Some(plan) = &self.packed {
+                // SAFETY: only the checked AVX2 plan is installed.
+                unsafe { plan.forward(tile,spectrum,scratch) };
+            } else {
+                self.forward.process_with_scratch(tile,spectrum,scratch)?;
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            self.forward.process_with_scratch(tile,spectrum,scratch)?;
             t.fft += now.elapsed();
             let now = Instant::now();
             let mut inverse = |kernel: &[C], tile: &mut [f32]| -> anyhow::Result<()> {
