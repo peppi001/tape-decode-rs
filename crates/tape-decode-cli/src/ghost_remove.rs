@@ -110,7 +110,7 @@ impl FilteredSource {
             let retained = self.raw.len();
             self.raw.resize(self.batch + 2 * HALO, 0.0);
             let started = self.profile.as_ref().map(|_| Instant::now());
-            let got = self.source.read(&mut self.raw[retained..])?;
+            let got = self.source.read_rf(&mut self.raw[retained..])?;
             if let (Some(p), Some(start)) = (&mut self.profile, started) {
                 p.input += start.elapsed();
             }
@@ -141,7 +141,7 @@ impl FilteredSource {
             let ((result, elapsed), filtered) = rayon::join(
                 || {
                     let start = wall.map(|_| Instant::now());
-                    let result = source.read(&mut next[2 * HALO..]);
+                    let result = source.read_rf(&mut next[2 * HALO..]);
                     // Recycled storage past a short read is not valid RF.
                     if let Ok(count) = &result {
                         next[2 * HALO + *count..].fill(0.0);

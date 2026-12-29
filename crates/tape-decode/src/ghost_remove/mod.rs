@@ -218,6 +218,22 @@ fn record_peak(f: &[f32], sign: f32, i: usize, h: f32, peaks: &mut Vec<(f32, usi
     if h > slope(right+1) { peaks.push((h, (i+right)/2)); }
 }
 
+fn accumulate_scalar(d: &mut [f32], u: &[f32], pad: usize, end: usize) {
+    // Keep the delayed samples and accumulator in L1 across all 13 taps.
+    // The accumulation order for each sample is identical to the reference.
+    const TILE: usize = 2048;
+    for (block, tile) in d[pad+100..end-100].chunks_mut(TILE).enumerate() {
+        tile.fill(0.0);
+        for k in 0..LINEAR.len() {
+            let src = pad + block*TILE + 106-5*k;
+            let source = &u[src..src+tile.len()];
+            for (a, &v) in tile.iter_mut().zip(source) {
+                *a += LINEAR[k]*v + QUADRATIC[k]*(v*v);
+            }
+        }
+    }
+}
+
 fn scalar_sample(re: &[f32], im: &[f32], i: usize) -> f32 {
     (im[i]*re[i-1]-re[i]*im[i-1]).atan2(re[i]*re[i-1]+im[i]*im[i-1])
 }
@@ -255,19 +271,22 @@ fn phase(re: &[f32], im: &[f32], delta: &mut [f32], timing: &mut GhostTiming,
     }
     timing.fm = start.elapsed();
     events(f, pulse, peaks, used);
-    // Keep the delayed samples and accumulator in L1 across all 13 taps.
-    // The accumulation order for each sample is identical to the reference.
-    const TILE: usize = 2048;
-    for (block, tile) in d[pad+100..end-100].chunks_mut(TILE).enumerate() {
-        tile.fill(0.0);
-        for k in 0..LINEAR.len() {
-            let src = pad + block*TILE + 106-5*k;
-            let source = &u[src..src+tile.len()];
-            for (a, &v) in tile.iter_mut().zip(source) {
-                *a += LINEAR[k]*v + QUADRATIC[k]*(v*v);
+    #[cfg(target_arch = "x86_64")]
+    if fast && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: features checked above, the helper checks slice bounds.
+        let first = unsafe { avx2::accumulate(u, d, pad+100, end-100) };
+        for i in first..end-100 {
+            d[i] = 0.0;
+            for k in 0..LINEAR.len() {
+                let v = u[i+6-5*k];
+                d[i] += LINEAR[k]*v + QUADRATIC[k]*(v*v);
             }
         }
+    } else {
+        accumulate_scalar(d, u, pad, end);
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    accumulate_scalar(d, u, pad, end);
     let mut first = pad+100;
     #[cfg(target_arch = "x86_64")]
     if fast && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {

@@ -15,6 +15,7 @@ use symphonia_core::io::{MediaSource, MediaSourceStream};
 use symphonia_core::units::Timestamp;
 
 use crate::reader::SampleSource;
+use rayon::prelude::*;
 
 /// Decode `source` (a seekable file or a forward-only pipe) as a FLAC sample
 /// source.
@@ -25,6 +26,8 @@ pub fn open(source: Box<dyn MediaSource>) -> Result<Box<dyn SampleSource>> {
 struct FlacSource {
     reader: FlacReader<'static>,
     decoder: FlacDecoder,
+    // Per-source state. Packet order is restored before exposing samples.
+    workers: Vec<(FlacDecoder, Vec<f32>)>,
     track_id: u32,
     /// Right shift undoing symphonia's normalization of samples to the full i32
     /// range (`32 - bits_per_sample`), then `scale` normalizes the native signed
@@ -81,6 +84,7 @@ impl FlacSource {
         Ok(Self {
             reader,
             decoder,
+            workers: Vec::new(),
             track_id,
             shift: 32 - bits,
             scale,
@@ -165,6 +169,73 @@ impl SampleSource for FlacSource {
         Ok(written)
     }
 
+    fn read_rf(&mut self, out: &mut [f32]) -> Result<usize> {
+        // Keep pipes, short reads and single-worker runs on the serial path.
+        if !self.seekable || out.len() < 262144 || rayon::current_num_threads() < 3
+            || std::env::var("TAPE_DECODE_FLAC_SERIAL").as_deref() == Ok("1")
+        {
+            return self.read(out);
+        }
+        if self.workers.is_empty() {
+            let params = self.reader.tracks().first().context("missing FLAC track")?
+                .codec_params.as_ref().and_then(CodecParameters::audio)
+                .context("missing FLAC parameters")?.clone();
+            for _ in 0..4 {
+                self.workers.push((FlacDecoder::try_new(&params, &AudioDecoderOptions::default())
+                    .context("failed to initialize RF packet decoder")?, Vec::new()));
+            }
+        }
+
+        let mut written = 0;
+        let shift = self.shift;
+        let scale = self.scale;
+        let mut packets = Vec::with_capacity(64);
+        loop {
+            let avail = &self.pending[self.pending_pos..];
+            let count = avail.len().min(out.len()-written);
+            out[written..written+count].copy_from_slice(&avail[..count]);
+            written += count;
+            self.pending_pos += count;
+            if written == out.len() || self.eof { break; }
+            self.pending.clear();
+            self.pending_pos = 0;
+            packets.clear();
+            // The final few packets may straddle a refill. Carry any unused
+            // decoded samples over to the next read, regardless of block size.
+            while packets.len() < 64 {
+                let Some(packet) = self.reader.next_packet().context("FLAC read error")? else {
+                    self.eof = true;
+                    break;
+                };
+                if packet.track_id == self.track_id { packets.push(packet); }
+            }
+            if packets.is_empty() { break; }
+            let groups = packets.len().div_ceil(16);
+            self.workers[..groups].par_iter_mut().zip(packets.par_chunks(16))
+                .try_for_each(|((decoder, samples), group)| -> Result<()> {
+                    samples.clear();
+                    for packet in group {
+                        let decoded = decoder.decode(packet).context("FLAC decode error")?;
+                        if decoded.frames() == 0 { continue; }
+                        let GenericAudioBufferRef::S32(buf) = decoded else {
+                            bail!("unexpected FLAC sample format (expected signed 32-bit)");
+                        };
+                        let plane = buf.plane(0).context("missing mono FLAC plane")?;
+                        samples.extend(plane.iter().map(|&s| ((s >> shift) as f32)*scale));
+                    }
+                    Ok(())
+                })?;
+            for (_, samples) in &self.workers[..groups] {
+                let n = samples.len().min(out.len()-written);
+                out[written..written+n].copy_from_slice(&samples[..n]);
+                written += n;
+                self.pending.extend_from_slice(&samples[n..]);
+            }
+        }
+        self.position += written as u64;
+        Ok(written)
+    }
+
     fn is_seekable(&self) -> bool {
         self.seekable
     }
@@ -172,6 +243,10 @@ impl SampleSource for FlacSource {
     fn seek_samples(&mut self, sample: u64) -> Result<()> {
         if self.seekable {
             self.decoder.reset();
+            for (decoder, samples) in &mut self.workers {
+                decoder.reset();
+                samples.clear();
+            }
             self.pending.clear();
             self.pending_pos = 0;
             // A stream of stated length ends at or before a sample past it.
@@ -217,3 +292,4 @@ impl SampleSource for FlacSource {
         self.skip_to(sample)
     }
 }
+

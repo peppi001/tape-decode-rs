@@ -250,3 +250,42 @@ pub(super) unsafe fn rotate(re: &[f32], im: &[f32], delta: &mut [f32], d: &[f32]
     }
     i
 }
+
+// Keep 32 accumulators in registers, avoiding 13 read/modify/write passes.
+// Preserve the separately rounded products and sequential tap order.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn accumulate(u: &[f32], d: &mut [f32], mut i: usize, end: usize) -> usize {
+    use super::{LINEAR, QUADRATIC};
+    assert!(i >= 54 && end <= d.len() && end+6 <= u.len());
+    while i+32 <= end {
+        let mut sums = [_mm256_setzero_ps(); 4];
+        for k in 0..13 {
+            let p = _mm256_set1_ps(LINEAR[k]);
+            let q = _mm256_set1_ps(QUADRATIC[k]);
+            for (lane, sum) in sums.iter_mut().enumerate() {
+                // SAFETY: offsets run from i-54 to i+31+6 inclusive.
+                let v = unsafe { _mm256_loadu_ps(u.as_ptr().add(i+6-5*k+lane*8)) };
+                let lin = _mm256_mul_ps(p,v);
+                let quad = _mm256_mul_ps(q,_mm256_mul_ps(v,v));
+                *sum = _mm256_add_ps(*sum,_mm256_add_ps(lin,quad));
+            }
+        }
+        for (lane, sum) in sums.into_iter().enumerate() {
+            // SAFETY: a full group of 32 outputs fits below end.
+            unsafe { _mm256_storeu_ps(d.as_mut_ptr().add(i+lane*8),sum) };
+        }
+        i += 32;
+    }
+    i
+}
+
+#[test]
+fn vector_taps_follow_scalar_order() {
+    if !is_x86_feature_detected!("avx2") { return; }
+    let u: Vec<_> = (0..4096).map(|i| (i as f32*0.57).sin()).collect();
+    let mut expected = vec![0.0;4096];
+    let mut actual = expected.clone();
+    super::accumulate_scalar(&mut expected, &u, 0, 4096);
+    let next = unsafe { accumulate(&u,&mut actual,100,3996) };
+    assert_eq!(expected[..next],actual[..next]);
+}

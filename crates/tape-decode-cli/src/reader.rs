@@ -172,6 +172,10 @@ pub trait SampleSource: Send {
     /// Read up to `out.len()` samples; a count below `out.len()` means EOF. A
     /// trailing partial sample at EOF is dropped. Sequential-only, valid on pipes.
     fn read(&mut self, out: &mut [f32]) -> Result<usize>;
+    /// Large sequential RF reads can use independent lossless input packets.
+    fn read_rf(&mut self, out: &mut [f32]) -> Result<usize> {
+        self.read(out)
+    }
     /// A preprocessing source appends the corresponding original RF to the
     /// caller's window. Plain sources leave the side channel empty.
     fn read_paired(&mut self, out: &mut [f32], _raw: &mut Vec<f32>) -> Result<usize> {
@@ -235,3 +239,4 @@ impl DecodeReader {
         self.source.seek_samples(sample)
     }
 }
+
