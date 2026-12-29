@@ -57,8 +57,19 @@ fn batch_size() -> usize {
     (2 * rayon::current_num_threads()).clamp(8, 48) * PAYLOAD
 }
 
-pub struct FilteredSource {
+// One bounded read is allowed in flight. Its source and buffer are returned
+// together, so seeks never race an original-RF read.
+struct ReadAhead {
     source: Box<dyn SampleSource>,
+    next: Vec<f32>,
+    result: Result<usize>,
+    elapsed: Duration,
+}
+
+pub struct FilteredSource {
+    source: Option<Box<dyn SampleSource>>,
+    seekable: bool,
+    input_pool: Option<rayon::ThreadPool>,
     filter: GhostRemove,
     scratch: GhostBatch,
     batch: usize,
@@ -68,9 +79,9 @@ pub struct FilteredSource {
     // A seekable source may be one batch ahead. A read error belongs to
     // that next batch and must not suppress already valid output.
     next: Vec<f32>,
-    prefetched: Option<Result<usize>>,
+    prefetched: Option<std::sync::mpsc::Receiver<ReadAhead>>,
     ready: Vec<f32>,
-    original: Vec<f32>,
+    advance: usize,
     cursor: usize,
     position: u64,
     eof: bool,
@@ -78,8 +89,21 @@ pub struct FilteredSource {
 
 impl FilteredSource {
     pub fn new(source: Box<dyn SampleSource>) -> Self {
+        let seekable = source.is_seekable();
+        // Keep the nested lossless packet jobs off the RF transform pool.
+        // Fall back to synchronous reads if no private workers are available.
+        let workers = std::env::var("TAPE_DECODE_GHOST_PREFETCH_THREADS")
+            .ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4).min(8);
+        let input_pool = if seekable && workers > 0 {
+            rayon::ThreadPoolBuilder::new().num_threads(workers)
+                .thread_name(|i| format!("ghost-input-{i}")).build().ok()
+        } else {
+            None
+        };
         Self {
-            source,
+            source: Some(source),
+            seekable,
+            input_pool,
             filter: GhostRemove::default(),
             scratch: GhostBatch::default(),
             batch: batch_size(),
@@ -88,7 +112,7 @@ impl FilteredSource {
             next: Vec::new(),
             prefetched: None,
             ready: Vec::new(),
-            original: Vec::new(),
+            advance: 0,
             cursor: 0,
             position: 0,
             eof: false,
@@ -99,18 +123,37 @@ impl FilteredSource {
         self.profile.as_ref().map(|p| Arc::clone(&p.waits))
     }
 
+    fn receive(&mut self) -> Result<Option<Result<usize>>> {
+        let Some(rx) = self.prefetched.take() else { return Ok(None) };
+        let read = rx.recv().map_err(|_| anyhow::anyhow!("Ghost RF input worker stopped"))?;
+        self.source = Some(read.source);
+        self.next = read.next;
+        if let Some(p) = &mut self.profile { p.input += read.elapsed; }
+        Ok(Some(read.result))
+    }
+
     fn refill(&mut self) -> Result<bool> {
         if self.eof {
             return Ok(false);
         }
         let wall = self.profile.as_ref().map(|_| Instant::now());
-        let (retained, got) = if let Some(result) = self.prefetched.take() {
-            (2 * HALO, result?)
+        let (retained, got) = if let Some(result) = self.receive()? {
+            let got = result?;
+            std::mem::swap(&mut self.raw, &mut self.next);
+            (2 * HALO, got)
         } else {
+            // The previous raw payload stays in place until the last paired
+            // read has consumed it. Compact only the remaining history.
+            if self.advance > 0 {
+                let left = self.raw.len() - self.advance;
+                self.raw.copy_within(self.advance.., 0);
+                self.raw.truncate(left);
+                self.advance = 0;
+            }
             let retained = self.raw.len();
             self.raw.resize(self.batch + 2 * HALO, 0.0);
             let started = self.profile.as_ref().map(|_| Instant::now());
-            let got = self.source.read_rf(&mut self.raw[retained..])?;
+            let got = self.source.as_mut().expect("idle source").read_rf(&mut self.raw[retained..])?;
             if let (Some(p), Some(start)) = (&mut self.profile, started) {
                 p.input += start.elapsed();
             }
@@ -123,44 +166,31 @@ impl FilteredSource {
             return Ok(false);
         }
         self.ready.resize(n, 0.0);
-        self.original.clear();
-        self.original.extend_from_slice(&self.raw[HALO..HALO+n]);
-        // A pipe could block waiting for a future batch. Keep synchronous
-        // reads there, and whenever we lack a complete right halo at EOF.
-        let overlap = available == self.batch + HALO && self.source.is_seekable();
-        let filter = &self.filter;
-        let scratch = &mut self.scratch;
-        let raw = &self.raw;
-        let profile = &mut self.profile;
-        let ready = &mut self.ready;
-        if overlap {
-            let next = &mut self.next;
-            next.resize(self.batch + 2 * HALO, 0.0);
-            next[..2 * HALO].copy_from_slice(&raw[n..n + 2 * HALO]);
-            let source = &mut self.source;
-            let ((result, elapsed), filtered) = rayon::join(
-                || {
-                    let start = wall.map(|_| Instant::now());
-                    let result = source.read_rf(&mut next[2 * HALO..]);
-                    // Recycled storage past a short read is not valid RF.
-                    if let Ok(count) = &result {
-                        next[2 * HALO + *count..].fill(0.0);
-                    }
-                    (result, start.map(|t| t.elapsed()))
-                },
-                || Self::filter_batch(filter, raw, ready, profile, scratch),
-            );
-            filtered?;
-            if let (Some(p), Some(elapsed)) = (profile.as_mut(), elapsed) {
-                p.input += elapsed;
-            }
-            std::mem::swap(&mut self.raw, &mut self.next);
-            self.prefetched = Some(result);
+        if let Some(pool) = self.input_pool.as_ref().filter(|_| available == self.batch + HALO) {
+            let mut next = std::mem::take(&mut self.next);
+            next.resize(self.batch+2*HALO, 0.0);
+            next[..2*HALO].copy_from_slice(&self.raw[n..n+2*HALO]);
+            let mut source = self.source.take().expect("idle source");
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            self.prefetched = Some(rx);
+            pool.spawn(move || {
+                let start = Instant::now();
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    source.read_rf(&mut next[2*HALO..])
+                })).unwrap_or_else(|_| Err(anyhow::anyhow!("Ghost RF input worker panicked")));
+                if let Ok(count) = &result {
+                    next[2*HALO+*count..].fill(0.0);
+                }
+                let _ = tx.send(ReadAhead { source, next, result, elapsed: start.elapsed() });
+            });
         } else {
-            Self::filter_batch(filter, raw, ready, profile, scratch)?;
-            self.raw.copy_within(n..HALO + available, 0);
-            self.raw.truncate(HALO + available - n);
+            // Pipes must never block on a speculative read. A short right
+            // halo is the tail of the stream, not part of the next payload.
+            self.advance = n;
         }
+        Self::filter_batch(&self.filter, &self.raw, &mut self.ready, &mut self.profile, &mut self.scratch)?;
+        let profile = &mut self.profile;
+        if self.advance > 0 { self.raw.truncate(HALO+available); }
         self.cursor = 0;
         if let (Some(p), Some(start)) = (profile.as_mut(), wall) {
             // Read and filter times overlap. Only wall time covers both.
@@ -236,7 +266,7 @@ impl SampleSource for FilteredSource {
             }
             let n = (self.ready.len() - self.cursor).min(out.len() - done);
             out[done..done + n].copy_from_slice(&self.ready[self.cursor..self.cursor + n]);
-            raw.extend_from_slice(&self.original[self.cursor..self.cursor + n]);
+            raw.extend_from_slice(&self.raw[HALO+self.cursor..HALO+self.cursor+n]);
             done += n;
             self.cursor += n;
         }
@@ -245,7 +275,7 @@ impl SampleSource for FilteredSource {
     }
 
     fn is_seekable(&self) -> bool {
-        self.source.is_seekable()
+        self.seekable
     }
 
     fn seek_samples(&mut self, sample: u64) -> Result<()> {
@@ -267,15 +297,18 @@ impl SampleSource for FilteredSource {
             return Ok(());
         }
         let start = sample.saturating_sub(HALO as u64);
-        self.source.seek_samples(start)?;
-        self.prefetched = None;
+        // An obsolete speculative read error does not belong to this seek.
+        let _ = self.receive()?;
+        let source = self.source.as_mut().expect("idle source");
+        source.seek_samples(start)?;
+        self.advance = 0;
         self.ready.clear();
         self.cursor = 0;
         self.position = sample;
         self.raw.clear();
         self.raw.resize(HALO, 0.0);
         let history = (sample - start) as usize;
-        self.eof = history != 0 && self.source.read(&mut self.raw[HALO - history..])? < history;
+        self.eof = history != 0 && source.read(&mut self.raw[HALO - history..])? < history;
         Ok(())
     }
 }
@@ -334,7 +367,7 @@ mod tests {
         let n = serial.read(&mut expected).unwrap();
         assert_eq!(n, 4 * PAYLOAD + 53);
         assert_eq!(pipeline.read(&mut actual[..7]).unwrap(), 7);
-        assert!(pipeline.prefetched.is_some());
+        assert_eq!(pipeline.prefetched.is_some(), pipeline.input_pool.is_some());
         pipeline.seek_samples(0).unwrap();
         assert!(pipeline.prefetched.is_none());
         assert_eq!(pipeline.read(&mut actual).unwrap(), n);
@@ -348,6 +381,28 @@ mod tests {
         for (i, &v) in raw.iter().enumerate() {
             assert_eq!(v, (((i + 23) % 1237) as f32 * 0.64).sin() * 0.12);
         }
+    }
+
+    #[test]
+    fn prefetch_error_belongs_to_the_next_read() {
+        struct FailAfterFirst(bool);
+        impl SampleSource for FailAfterFirst {
+            fn is_seekable(&self) -> bool { true }
+            fn seek_samples(&mut self, _: u64) -> Result<()> { self.0 = false; Ok(()) }
+            fn read(&mut self, dst: &mut [f32]) -> Result<usize> {
+                if self.0 { bail!("intentional input error"); }
+                self.0 = true;
+                dst.fill(0.0625);
+                Ok(dst.len())
+            }
+        }
+        let mut src = FilteredSource::new(Box::new(FailAfterFirst(false)));
+        src.batch = PAYLOAD;
+        let mut first = vec![0.0; PAYLOAD];
+        let mut raw = Vec::new();
+        assert_eq!(src.read_paired(&mut first, &mut raw).unwrap(), PAYLOAD);
+        assert!(raw.iter().all(|&x| x == 0.0625));
+        assert!(src.read(&mut first[..1]).unwrap_err().to_string().contains("intentional"));
     }
 
     #[test]

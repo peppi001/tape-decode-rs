@@ -63,6 +63,29 @@ impl GhostRemove {
     }
 }
 
+// Reduce independent windows together so the CPU can overlap their
+// dependency chains. Keep each sum in its original left-to-right f32 order.
+fn envelope_levels(x: &[f32], y: &[f32]) -> [f32; 4] {
+    assert_eq!(x.len(), 5 * STEP);
+    assert_eq!(x.len(), y.len());
+    let mut before = [0.0_f32; 4];
+    let mut after = [0.0_f32; 4];
+    for i in 0..2*STEP {
+        for j in 0..4 {
+            before[j] += x[i+j*STEP];
+            after[j] += y[i+j*STEP];
+        }
+    }
+    std::array::from_fn(|j| {
+        let den = after[j] / (2*STEP) as f32;
+        if den > 1e-10 {
+            ((before[j] / (2*STEP) as f32)/den).clamp(0.75,1.25)-1.0
+        } else {
+            0.0
+        }
+    })
+}
+
 impl GhostBatch {
     pub fn process(&mut self, filter: &GhostRemove, raw: &[f32], out: &mut [f32])
         -> anyhow::Result<GhostTiming>
@@ -101,15 +124,21 @@ impl GhostBatch {
                 let start = Instant::now();
                 let base = index*PAYLOAD;
                 let lo = base+HALO;
-                let mut levels = [0.0; PAYLOAD/STEP+1];
-                for (j, level) in levels[..=dest.len().div_ceil(STEP)].iter_mut().enumerate() {
-                    let center = lo+j*STEP;
-                    let range = center-STEP..(center+STEP).min(n);
-                    let den = mean(&filtered[range.clone()]);
-                    if den > 1e-10 {
-                        *level = (mean(&original[range])/den).clamp(0.75,1.25)-1.0;
+                let levels = if dest.len() == PAYLOAD {
+                    let span = lo-STEP..lo+PAYLOAD+STEP;
+                    envelope_levels(&original[span.clone()], &filtered[span])
+                } else {
+                    let mut levels = [0.0; PAYLOAD/STEP+1];
+                    for (j, level) in levels[..=dest.len().div_ceil(STEP)].iter_mut().enumerate() {
+                        let center = lo+j*STEP;
+                        let range = center-STEP..(center+STEP).min(n);
+                        let den = mean(&filtered[range.clone()]);
+                        if den > 1e-10 {
+                            *level = (mean(&original[range])/den).clamp(0.75,1.25)-1.0;
+                        }
                     }
-                }
+                    levels
+                };
                 GAIN.with(|slot| -> anyhow::Result<()> {
                     let mut buf = slot.borrow_mut();
                     buf.resize(N,1.0);
@@ -123,13 +152,19 @@ impl GhostBatch {
                         let a = &carrier[range];
                         let slope = levels[k+1]-levels[k];
                         let gain = &buf[HALO+k*STEP..HALO+k*STEP+part.len()];
-                        for i in 0..part.len() {
+                        let mut first = 0;
+                        #[cfg(target_arch = "x86_64")]
+                        if !guarded && is_x86_feature_detected!("avx2") {
+                            // SAFETY: feature checked here and lengths checked by the helper.
+                            first = unsafe { avx2::finish(x,d,a,levels[k],slope,part)? };
+                        }
+                        for i in first..part.len() {
                             let weight = if guarded { gain[i] } else { 1.0 };
                             let level = levels[k]+slope*(i as f32/STEP as f32);
                             let value = x[i]+weight*(d[i]+level*a[i]);
                             part[i] = (value*32768.0).round_ties_even().clamp(-32768.0,32767.0)/32768.0;
                         }
-                        anyhow::ensure!(part.iter().all(|v| v.is_finite()), "Non-finite RF sample");
+                        anyhow::ensure!(part[first..].iter().all(|v| v.is_finite()), "Non-finite RF sample");
                     }
                     Ok(())
                 })?;
@@ -143,6 +178,17 @@ impl GhostBatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interleaved_levels_keep_scalar_bits() {
+        let x: Vec<_> = (0..5*STEP).map(|i| (i%157) as f32/113.0).collect();
+        let y: Vec<_> = (0..5*STEP).map(|i| (i%131) as f32/101.0).collect();
+        for (i, v) in envelope_levels(&x,&y).iter().enumerate() {
+            let r = i*STEP..(i+2)*STEP;
+            let expected = (mean(&x[r.clone()])/mean(&y[r])).clamp(0.75,1.25)-1.0;
+            assert_eq!(v.to_bits(), expected.to_bits());
+        }
+    }
 
     #[test]
     fn shared_pass_preserves_dropout_and_refill_boundaries() {

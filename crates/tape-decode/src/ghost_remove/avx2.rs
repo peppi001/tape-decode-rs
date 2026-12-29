@@ -289,3 +289,46 @@ fn vector_taps_follow_scalar_order() {
     let next = unsafe { accumulate(&u,&mut actual,100,3996) };
     assert_eq!(expected[..next],actual[..next]);
 }
+
+// Eight unguarded outputs at a time. Use separate mul/add operations and
+// round to nearest even on the same s16 grid as the scalar tail.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn finish(x: &[f32], delta: &[f32], carrier: &[f32], level: f32,
+                            slope: f32, out: &mut [f32]) -> anyhow::Result<usize> {
+    let n = out.len();
+    assert_eq!((x.len(),delta.len(),carrier.len()),(n,n,n));
+    let v = |a| _mm256_set1_ps(a);
+    let mut index = _mm256_setr_ps(0.,1.,2.,3.,4.,5.,6.,7.);
+    let mut i = 0;
+    let mut bad = _mm256_setzero_ps();
+    while i+8 <= n {
+        // SAFETY: the four non-overlapping slices all have n elements.
+        unsafe {
+            let a = _mm256_loadu_ps(carrier.as_ptr().add(i));
+            let d = _mm256_loadu_ps(delta.as_ptr().add(i));
+            let raw = _mm256_loadu_ps(x.as_ptr().add(i));
+            let pos = _mm256_mul_ps(index, v(1.0/super::STEP as f32));
+            let k = _mm256_add_ps(v(level), _mm256_mul_ps(v(slope), pos));
+            let sample = _mm256_add_ps(raw, _mm256_add_ps(d, _mm256_mul_ps(k, a)));
+            let magnitude = _mm256_andnot_ps(v(-0.0), sample);
+            bad = _mm256_or_ps(bad, _mm256_cmp_ps::<_CMP_NLE_UQ>(magnitude, v(f32::MAX)));
+            let scaled = _mm256_mul_ps(sample,v(32768.0));
+            let rounded = _mm256_round_ps::<{_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC}>(scaled);
+            let clipped = _mm256_max_ps(v(-32768.0),_mm256_min_ps(v(32767.0),rounded));
+            _mm256_storeu_ps(out.as_mut_ptr().add(i),_mm256_mul_ps(clipped,v(1.0/32768.0)));
+        }
+        index = _mm256_add_ps(index,v(8.0));
+        i += 8;
+    }
+    anyhow::ensure!(_mm256_movemask_ps(bad) == 0, "Non-finite RF sample");
+    Ok(i)
+}
+
+#[test]
+fn vector_finish_preserves_ties_and_clipping() {
+    if !is_x86_feature_detected!("avx2") { return; }
+    let x = [-2.0,-1.0,-1.5/32768.0,-0.5/32768.0,0.5/32768.0,1.5/32768.0,1.0,1.5];
+    let mut out = [0.0;8];
+    unsafe { finish(&x,&[0.0;8],&[0.0;8],0.,0.,&mut out).unwrap(); }
+    assert_eq!(out,x.map(|v| (v*32768.0).round_ties_even().clamp(-32768.0,32767.0)/32768.0));
+}
