@@ -35,6 +35,8 @@ pub struct GhostTiming {
 }
 
 pub struct GhostRemove {
+    #[cfg(target_arch = "x86_64")]
+    packed: Option<avx2::PackedInverse>,
     forward: Arc<dyn RealToComplex<f32>>,
     inverse: Arc<dyn ComplexToReal<f32>>,
     real: Vec<C>,
@@ -68,6 +70,10 @@ impl GhostRemove {
             spectrum
         };
         Self {
+            #[cfg(target_arch = "x86_64")]
+            packed: if fast && is_x86_feature_detected!("avx2") {
+                avx2::PackedInverse::checked(&*inverse)
+            } else { None },
             real: response(&REAL),
             imag: response(&IMAG),
             equalizer: response(&FIR),
@@ -383,6 +389,12 @@ impl GhostRemove {
             t.fft += now.elapsed();
             let now = Instant::now();
             let mut inverse = |kernel: &[C], tile: &mut [f32]| -> anyhow::Result<()> {
+                #[cfg(target_arch = "x86_64")]
+                if let Some(plan) = &self.packed {
+                    // SAFETY: this plan is only created on AVX2 hosts.
+                    unsafe { plan.apply(spectrum,kernel,product,tile,scratch) };
+                    return Ok(());
+                }
                 for ((dst, &v), &k) in product.iter_mut().zip(spectrum.iter()).zip(kernel) {
                     *dst = v*k;
                 }

@@ -12,25 +12,21 @@ unsafe fn angles(yf: __m128, xf: __m128) -> __m128 {
     let positive = _mm256_cmp_pd::<_CMP_GT_OQ>(x, v(0.0));
     let valid = _mm256_and_pd(_mm256_and_pd(lo, hi), positive);
     if _mm256_movemask_pd(valid) == 15 {
-        // atan(y/x) = pi/4 + atan(u), |u| <= 1/3. The alternating
-        // series through degree 23 has remainder <= (1/3)^25/25.
+        // Reduce the carrier angles around pi/4, so |u| <= 1/3.
         let u = _mm256_div_pd(_mm256_sub_pd(y, x), _mm256_add_pd(y, x));
         let z = _mm256_mul_pd(u, u);
-        let mut p = v(-1.0 / 23.0);
-        macro_rules! step {
-            ($c:expr) => { p = _mm256_fmadd_pd(p, z, v($c)); };
-        }
-        step!(1.0 / 21.0);
-        step!(-1.0 / 19.0);
-        step!(1.0 / 17.0);
-        step!(-1.0 / 15.0);
-        step!(1.0 / 13.0);
-        step!(-1.0 / 11.0);
-        step!(1.0 / 9.0);
-        step!(-1.0 / 7.0);
-        step!(1.0 / 5.0);
-        step!(-1.0 / 3.0);
-        step!(1.0);
+        // Degree-7 Chebyshev interpolation of atan(sqrt(z))/sqrt(z)
+        // at the eight Chebyshev roots mapped to [0,1/9]. From the integral
+        // of 1/(1+z*t*t) over t=0..1, interpolation error <= 2/(17*36^8).
+        // Evaluate independent pairs before combining them to reduce latency.
+        let pair = |a,b| _mm256_fmadd_pd(v(a),z,v(b));
+        let p0 = pair(-0.3333333333005421,0.9999999999999716);
+        let p1 = pair(-0.14285669143542462,0.19999999377803218);
+        let p2 = pair(-0.09059199563154935,0.11109494390020327);
+        let p3 = pair(-0.04571243222629021,0.07342092550138098);
+        let z2 = _mm256_mul_pd(z,z);
+        let p = _mm256_fmadd_pd(_mm256_fmadd_pd(p3,z2,p2),
+            _mm256_mul_pd(z2,z2), _mm256_fmadd_pd(p1,z2,p0));
         let angle = _mm256_fmadd_pd(p, u, v(std::f64::consts::FRAC_PI_4));
         let rounded = _mm256_cvtpd_ps(angle);
         let diff = _mm256_andnot_pd(v(-0.0), _mm256_sub_pd(angle, _mm256_cvtps_pd(rounded)));
@@ -40,9 +36,14 @@ unsafe fn angles(yf: __m128, xf: __m128) -> __m128 {
             v(1.0 / 67108864.0), v(1.0 / 33554432.0),
             _mm256_cmp_pd::<_CMP_GE_OQ>(angle, v(0.5)),
         );
-        let safe = _mm256_cmp_pd::<_CMP_LT_OQ>(diff, _mm256_sub_pd(half, v(1e-12)));
+        let safe = _mm256_cmp_pd::<_CMP_LT_OQ>(diff, _mm256_sub_pd(half, v(2e-12)));
         if _mm256_movemask_pd(safe) == 15 {
             return rounded;
+        }
+        // Re-evaluate the entire group at rounding boundaries, including
+        // the original scalar fallback decision used by the V5.1 path.
+        if let Some(result) = unsafe { reference_angles(u,z,half) } {
+            return result;
         }
     }
     // Preserve the host library's quadrant, signed-zero and exceptional cases.
@@ -56,6 +57,31 @@ unsafe fn angles(yf: __m128, xf: __m128) -> __m128 {
         ys[i] = ys[i].atan2(xs[i]);
     }
     unsafe { _mm_loadu_ps(ys.as_ptr()) }
+}
+
+#[target_feature(enable = "avx2,fma")]
+unsafe fn reference_angles(u: __m256d, z: __m256d, half: __m256d) -> Option<__m128> {
+    let v = |x| _mm256_set1_pd(x);
+    let mut p = v(-1.0 / 23.0);
+    macro_rules! step {
+        ($c:expr) => { p = _mm256_fmadd_pd(p, z, v($c)); };
+    }
+    step!(1.0 / 21.0);
+    step!(-1.0 / 19.0);
+    step!(1.0 / 17.0);
+    step!(-1.0 / 15.0);
+    step!(1.0 / 13.0);
+    step!(-1.0 / 11.0);
+    step!(1.0 / 9.0);
+    step!(-1.0 / 7.0);
+    step!(1.0 / 5.0);
+    step!(-1.0 / 3.0);
+    step!(1.0);
+    let angle = _mm256_fmadd_pd(p, u, v(std::f64::consts::FRAC_PI_4));
+    let rounded = _mm256_cvtpd_ps(angle);
+    let diff = _mm256_andnot_pd(v(-0.0), _mm256_sub_pd(angle,_mm256_cvtps_pd(rounded)));
+    let safe = _mm256_cmp_pd::<_CMP_LT_OQ>(diff, _mm256_sub_pd(half,v(1e-12)));
+    (_mm256_movemask_pd(safe) == 15).then_some(rounded)
 }
 
 /// Requires AVX2 and FMA. Both slices must contain one complete RF block.
@@ -331,4 +357,150 @@ fn vector_finish_preserves_ties_and_clipping() {
     let mut out = [0.0;8];
     unsafe { finish(&x,&[0.0;8],&[0.0;8],0.,0.,&mut out).unwrap(); }
     assert_eq!(out,x.map(|v| (v*32768.0).round_ties_even().clamp(-32768.0,32767.0)/32768.0));
+}
+
+// Fold multiplication and real inverse packing into one pass. For a real
+// 8192-sample tile, one 4096-point complex inverse yields the even and odd
+// samples in adjacent lanes. The full-transform path stays with realfft.
+use super::{C, SMALL};
+const HALF: usize = SMALL/2;
+pub(super) struct PackedInverse {
+    fft: std::sync::Arc<dyn rustfft::Fft<f32>>,
+    factors: Vec<C>,
+}
+
+impl PackedInverse {
+    pub(super) fn checked(reference: &dyn realfft::ComplexToReal<f32>) -> Option<Self> {
+        if !is_x86_feature_detected!("avx2") { return None; }
+        let fft = rustfft::FftPlanner::<f32>::new().plan_fft_inverse(HALF);
+        if fft.get_outofplace_scratch_len() > reference.get_scratch_len() {
+            return None;
+        }
+        let factors = (0..HALF/2).map(|k| {
+            let angle = k as f64 * (std::f64::consts::TAU / SMALL as f64);
+            C::new(angle.cos() as f32,angle.sin() as f32)
+        }).collect();
+        let plan = Self { fft, factors };
+        // Require the same output on the installed FFT backend before use.
+        let mut seed = 41_u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed as i32 as f32) / 2147483648.0
+        };
+        let mut bins = || (0..=HALF).map(|i| {
+            C::new(random(),if i == 0 || i == HALF { 0.0 } else { random() })
+        }).collect::<Vec<_>>();
+        let x = bins();
+        let k = bins();
+        let mut p: Vec<C> = x.iter().zip(&k).map(|(&a,&b)| a*b).collect();
+        let mut expected = vec![0.0; SMALL];
+        reference.process(&mut p, &mut expected).ok()?;
+        let mut got = vec![0.0; SMALL];
+        let mut scratch = reference.make_scratch_vec();
+        // SAFETY: AVX2 and transform sizes checked above.
+        unsafe { plan.apply(&x,&k,&mut p,&mut got,&mut scratch) };
+        expected.iter().zip(got).all(|(a,b)| a.to_bits()==b.to_bits()).then_some(plan)
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn prepare(&self, x: &[C], k: &[C], p: &mut [C]) {
+        assert_eq!((x.len(),k.len(),p.len()),(HALF+1,HALF+1,HALF+1));
+        let dc = x[0].re*k[0].re;
+        let ny = x[HALF].re*k[HALF].re;
+        p[0] = C::new(dc+ny,dc-ny);
+        let mid = x[HALF/2]*k[HALF/2];
+        p[HALF/2] = (mid+mid).conj();
+        let flip = _mm256_setr_ps(0.,-0.,0.,-0.,0.,-0.,0.,-0.);
+        let reverse = |v| _mm256_castpd_ps(_mm256_permute4x64_pd::<0x1b>(_mm256_castps_pd(v)));
+        // Each vector has four adjacent complex bins. Corresponding upper
+        // bins run in reverse order. Multiplication stays separately rounded.
+        let product = |j| unsafe {
+            let a = _mm256_loadu_ps(x.as_ptr().add(j).cast());
+            let b = _mm256_loadu_ps(k.as_ptr().add(j).cast());
+            _mm256_addsub_ps(_mm256_mul_ps(_mm256_moveldup_ps(a),b),
+                _mm256_mul_ps(_mm256_movehdup_ps(a),_mm256_permute_ps::<0xb1>(b)))
+        };
+        let mut i = 1;
+        while i+4 <= HALF/2 {
+            let j = HALF-i-3;
+            // SAFETY: both ranges have four bins, lie strictly between
+            // DC and Nyquist, and exclude the separately handled middle bin.
+            unsafe {
+                let a = product(i);
+                let b = reverse(product(j));
+                let sum = _mm256_add_ps(a,b);
+                let dif = _mm256_sub_ps(a,b);
+                let base = _mm256_blend_ps::<0xaa>(sum,dif);
+                let side = _mm256_blend_ps::<0xaa>(dif,sum);
+                let w = _mm256_loadu_ps(self.factors.as_ptr().add(i).cast());
+                let rot = _mm256_add_ps(
+                    _mm256_mul_ps(_mm256_permute_ps::<0xb1>(side), w),
+                    _mm256_mul_ps(side,_mm256_xor_ps(_mm256_permute_ps::<0xb1>(w),flip)));
+                _mm256_storeu_ps(p.as_mut_ptr().add(i).cast(), _mm256_sub_ps(base,rot));
+                let mirror = _mm256_xor_ps(_mm256_add_ps(base,rot),flip);
+                _mm256_storeu_ps(p.as_mut_ptr().add(j).cast(),reverse(mirror));
+            }
+            i += 4;
+        }
+        while i < HALF/2 {
+            let j = HALF-i;
+            let a = x[i]*k[i];
+            let b = x[j]*k[j];
+            let w = self.factors[i];
+            let s = a+b;
+            let d = a-b;
+            let u = s.im*w.re + d.re*w.im;
+            let v = s.im*w.im - d.re*w.re;
+            p[i] = C::new(s.re-u,d.im-v);
+            p[j] = C::new(s.re+u,-d.im-v);
+            i += 1;
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn apply(&self, x: &[C], k: &[C], p: &mut [C],
+                               dst: &mut [f32], scratch: &mut [C]) {
+        assert_eq!(dst.len(),SMALL);
+        // SAFETY: Complex32 is a repr(C) pair of f32 values, and we borrow
+        // the exclusive output slice for exactly HALF complex samples.
+        unsafe {
+            self.prepare(x,k,p);
+            let out = std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<C>(),HALF);
+            self.fft.process_outofplace_with_scratch(&mut p[..HALF],out,scratch);
+        }
+    }
+}
+
+#[test]
+fn packed_inverse_matches_real_fft() {
+    if !is_x86_feature_detected!("avx2") { return; }
+    let reference = realfft::RealFftPlanner::<f32>::new().plan_fft_inverse(SMALL);
+    assert!(PackedInverse::checked(&*reference).is_some());
+}
+
+#[test]
+fn carrier_angles_preserve_reference_rounding() {
+    if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") { return; }
+    // Sweep the normal band including the exponent transition at 0.5 rad.
+    for i in 0..65536 {
+        let y: [f32;4] = std::array::from_fn(|j| 0.5 + (4*i+j) as f32 / 262144.0);
+        let mut got = [0.0;4];
+        // SAFETY: four lanes per array, both instruction sets checked above.
+        unsafe {
+            let b = _mm_loadu_ps(y.as_ptr());
+            let x = _mm_set1_ps(1.0);
+            _mm_storeu_ps(got.as_mut_ptr(), angles(b,x));
+            let u = _mm256_div_pd(_mm256_cvtps_pd(_mm_sub_ps(b,x)),
+                _mm256_add_pd(_mm256_cvtps_pd(b),_mm256_set1_pd(1.0)));
+            let halves = y.map(|v| if (v as f64).atan() >= 0.5 { 1.0_f64/33554432.0 } else { 1.0_f64/67108864.0 });
+            let expected = reference_angles(u,_mm256_mul_pd(u,u),_mm256_loadu_pd(halves.as_ptr()));
+            let mut reference = [0.0;4];
+            if let Some(value) = expected {
+                _mm_storeu_ps(reference.as_mut_ptr(),value);
+            } else {
+                reference = y.map(|v| v.atan2(1.0));
+            }
+            assert_eq!(got, reference);
+        }
+    }
 }
