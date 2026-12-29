@@ -433,9 +433,12 @@ impl PackedInverse {
                 let base = _mm256_blend_ps::<0xaa>(sum,dif);
                 let side = _mm256_blend_ps::<0xaa>(dif,sum);
                 let w = _mm256_loadu_ps(self.factors.as_ptr().add(i).cast());
+                // side = [difference.re, sum.im]. Scale both lanes by
+                // sine and add [sum.im, -difference.re] times cosine.
                 let rot = _mm256_add_ps(
-                    _mm256_mul_ps(_mm256_permute_ps::<0xb1>(side), w),
-                    _mm256_mul_ps(side,_mm256_xor_ps(_mm256_permute_ps::<0xb1>(w),flip)));
+                    _mm256_mul_ps(_mm256_permute_ps::<0xb1>(side),
+                                  _mm256_xor_ps(_mm256_moveldup_ps(w),flip)),
+                    _mm256_mul_ps(side,_mm256_movehdup_ps(w)));
                 _mm256_storeu_ps(p.as_mut_ptr().add(i).cast(), _mm256_sub_ps(base,rot));
                 let mirror = _mm256_xor_ps(_mm256_add_ps(base,rot),flip);
                 _mm256_storeu_ps(p.as_mut_ptr().add(j).cast(),reverse(mirror));
