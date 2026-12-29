@@ -1,4 +1,4 @@
-use super::{record_peak, scalar_sample, N, MARGIN};
+use super::{record_peak, scalar_sample, BORDER, MARGIN};
 use std::arch::x86_64::*;
 
 #[target_feature(enable = "avx2,fma")]
@@ -61,12 +61,12 @@ unsafe fn angles(yf: __m128, xf: __m128) -> __m128 {
 /// Requires AVX2 and FMA. Both slices must contain one complete RF block.
 #[target_feature(enable = "avx2,fma")]
 pub(super) unsafe fn frequency(re: &[f32], im: &[f32], out: &mut [f32], pad: usize) {
-    assert_eq!(re.len(), N);
-    assert_eq!(im.len(), N);
-    assert_eq!(out.len(), N);
-    assert!(pad == 0 || pad == MARGIN);
+    assert_eq!(re.len(), im.len());
+    assert_eq!(re.len(), out.len());
+    assert!(re.len() > 2*pad+8);
+    assert!(matches!(pad, 0 | MARGIN | BORDER));
     let mut i = pad+1;
-    while i + 4 <= N-pad {
+    while i + 4 <= re.len()-pad {
         // Loads span i-1..=i+3 and stores span i..=i+3. Keep the two
         // products separately rounded just like the scalar decoder.
         unsafe {
@@ -81,7 +81,7 @@ pub(super) unsafe fn frequency(re: &[f32], im: &[f32], out: &mut [f32], pad: usi
         }
         i += 4;
     }
-    for j in i..N-pad {
+    for j in i..re.len()-pad {
         out[j] = scalar_sample(re, im, j);
     }
 }
@@ -91,10 +91,10 @@ pub(super) unsafe fn frequency(re: &[f32], im: &[f32], out: &mut [f32], pad: usi
 // A flat maximum is resolved by the same scalar routine as the fallback.
 #[target_feature(enable = "avx2")]
 pub(super) unsafe fn collect(f: &[f32], sign: f32, peaks: &mut Vec<(f32, usize)>) -> usize {
-    assert_eq!(f.len(), N);
+    assert!(f.len() > 400);
     let mut i = 151;
     let polarity = _mm256_set1_ps(sign);
-    while i+8 <= N-210 {
+    while i+8 <= f.len()-210 {
         // SAFETY: reads cover i-7 through i+13 within a checked N-sample slice.
         let slope = |j: usize| unsafe {
             let a = _mm256_loadu_ps(f.as_ptr().add(j+6));
@@ -147,10 +147,12 @@ pub(super) fn compatible() -> bool {
 
 #[target_feature(enable = "avx2")]
 pub(super) unsafe fn windows(d: &[f32], u: &mut [f32], f: &mut [f32], pad: usize) -> usize {
-    assert_eq!((d.len(), u.len(), f.len()), (N,N,N));
-    assert!(pad == 0 || pad == MARGIN);
+    assert_eq!(d.len(), u.len());
+    assert_eq!(d.len(), f.len());
+    assert!(d.len() > 2*pad+16);
+    assert!(matches!(pad, 0 | MARGIN | BORDER));
     let mut i = pad+4;
-    while i+8 <= N-pad-3 {
+    while i+8 <= d.len()-pad-3 {
         // SAFETY: all loads and stores are within i-4..=i+10.
         unsafe {
             let read = |j| _mm256_loadu_ps(d.as_ptr().add(j));
@@ -171,6 +173,7 @@ pub(super) unsafe fn windows(d: &[f32], u: &mut [f32], f: &mut [f32], pad: usize
 #[test]
 fn vector_windows_and_checked_phase_match_scalar() {
     if !is_x86_feature_detected!("avx2") { return; }
+    use super::N;
     let re: Vec<_> = (0..N).map(|i| (i as f32*0.68).cos()).collect();
     let im: Vec<_> = (0..N).map(|i| (i as f32*0.68).sin()).collect();
     let mut d = vec![0.0; N];
@@ -188,4 +191,62 @@ fn vector_windows_and_checked_phase_match_scalar() {
         assert_eq!(u[j], (sum*(6.3662/7.0)-4.45).clamp(-1.2,1.4));
         assert_eq!(f[j], (sum+d[j-4])*(6.3662/8.0));
     }
+}
+
+
+// Evaluate the two Taylor series independently in f64. For |x| <= 0.5
+// the first omitted terms are below 5e-14. Convert to f32 before the
+// original multiply/subtract sequence. Large angles use the host library.
+#[target_feature(enable = "avx2,fma")]
+pub(super) unsafe fn rotate(re: &[f32], im: &[f32], delta: &mut [f32], d: &[f32],
+                           pulse: &[f32], mut i: usize, end: usize) -> usize {
+    assert!([re.len(), im.len(), delta.len(), d.len(), pulse.len()].iter().all(|&n| n >= end));
+    let v = |x: f64| _mm256_set1_pd(x);
+    while i+4 <= end {
+        // SAFETY: i..i+4 lies in each checked slice.
+        unsafe {
+            let a = _mm_loadu_ps(d.as_ptr().add(i));
+            let small = _mm_cmple_ps(_mm_andnot_ps(_mm_set1_ps(-0.0),a), _mm_set1_ps(0.5));
+            if _mm_movemask_ps(small) == 15 {
+                let x = _mm256_cvtps_pd(a);
+                let z = _mm256_mul_pd(x,x);
+                let mut s = v(1.0/6227020800.0);
+                let mut c = v(1.0/479001600.0);
+                macro_rules! step {
+                    ($s:expr, $c:expr) => {
+                        s = _mm256_fmadd_pd(s,z,v($s));
+                        c = _mm256_fmadd_pd(c,z,v($c));
+                    };
+                }
+                step!(-1.0/39916800.0, -1.0/3628800.0);
+                step!(1.0/362880.0, 1.0/40320.0);
+                step!(-1.0/5040.0, -1.0/720.0);
+                step!(1.0/120.0, 1.0/24.0);
+                step!(-1.0/6.0, -0.5);
+                step!(1.0, 1.0);
+                let sin = _mm256_cvtpd_ps(_mm256_mul_pd(s,x));
+                let cos = _mm_sub_ps(_mm256_cvtpd_ps(c), _mm_set1_ps(1.0));
+                let r = _mm_mul_ps(_mm_loadu_ps(re.as_ptr().add(i)),cos);
+                let q = _mm_mul_ps(_mm_loadu_ps(im.as_ptr().add(i)),sin);
+                let p = delta.as_mut_ptr().add(i);
+                _mm_storeu_ps(p, _mm_add_ps(_mm_loadu_ps(p),_mm_sub_ps(r,q)));
+            } else {
+                for j in i..i+4 {
+                    let (s,c) = d[j].sin_cos();
+                    delta[j] += re[j]*(c-1.0)-im[j]*s;
+                }
+            }
+            let extra = _mm_loadu_ps(pulse.as_ptr().add(i));
+            if _mm_movemask_ps(_mm_cmpneq_ps(extra, _mm_setzero_ps())) != 0 {
+                for j in i..i+4 {
+                    if pulse[j] != 0.0 {
+                        let (s,c) = pulse[j].sin_cos();
+                        delta[j] += re[j]*(c-1.0)-im[j]*s;
+                    }
+                }
+            }
+        }
+        i += 4;
+    }
+    i
 }

@@ -1,6 +1,8 @@
 //! Streaming version of the 40 MS/s PAL VHS Plateau RF equalizer.
 //! The two phase terms are independent additive corrections to the original RF.
 mod model;
+mod batch;
+pub use batch::GhostBatch;
 #[cfg(target_arch = "x86_64")]
 mod avx2;
 
@@ -147,14 +149,18 @@ struct PhaseBuffers {
 
 impl Workspace {
     fn new(filter: &GhostRemove) -> Self {
-        let signal = || vec![0.0; N];
+        Self::sized(filter, N)
+    }
+
+    fn sized(filter: &GhostRemove, len: usize) -> Self {
+        let signal = || vec![0.0; len];
         let size = filter.forward.get_scratch_len().max(filter.inverse.get_scratch_len());
         Self {
             input: signal(), re: signal(), im: signal(), delta: signal(),
             original: signal(),
             phase: PhaseBuffers {
                 d: signal(), u: signal(), f: signal(), pulse: signal(),
-                peaks: Vec::new(), used: vec![false; N],
+                peaks: Vec::new(), used: vec![false; len],
             },
             tile: vec![0.0; SMALL],
             spectrum: filter.forward.make_output_vec(),
@@ -179,7 +185,7 @@ fn events(f: &[f32], angle: &mut [f32], peaks: &mut Vec<(f32, usize)>, used: &mu
             // SAFETY: checked at runtime. The helper validates the slice size.
             i = unsafe { avx2::collect(f, sign, peaks) };
         }
-        while i < N-210 {
+        while i < f.len()-210 {
             let h = slope(i);
             if h >= 0.78 && h > slope(i-1) {
                 record_peak(f, sign, i, h, peaks);
@@ -208,7 +214,7 @@ fn events(f: &[f32], angle: &mut [f32], peaks: &mut Vec<(f32, usize)>, used: &mu
 fn record_peak(f: &[f32], sign: f32, i: usize, h: f32, peaks: &mut Vec<(f32, usize)>) {
     let slope = |j: usize| sign * (f[j+6]-f[j-6]);
     let mut right = i;
-    while right < N-210 && slope(right+1) == h { right += 1; }
+    while right < f.len()-210 && slope(right+1) == h { right += 1; }
     if h > slope(right+1) { peaks.push((h, (i+right)/2)); }
 }
 
@@ -220,15 +226,15 @@ fn phase(re: &[f32], im: &[f32], delta: &mut [f32], timing: &mut GhostTiming,
          buf: &mut PhaseBuffers, fast: bool) {
     let start = Instant::now();
     let PhaseBuffers { d, u, f, pulse, peaks, used } = buf;
-    let pad = if fast { MARGIN } else { 0 };
-    let end = N-pad;
+    let pad = if re.len() != N { BORDER } else if fast { MARGIN } else { 0 };
+    let end = re.len()-pad;
     d[pad] = 0.0;
     let mut from = pad+1;
     #[cfg(target_arch = "x86_64")]
     {
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
             && (fast || avx2::compatible()) {
-            // SAFETY: both features are checked. All buffers have N samples.
+            // SAFETY: both features are checked. Buffer lengths are checked by frequency.
             unsafe { avx2::frequency(re, im, d, pad) };
             from = end;
         }
@@ -262,7 +268,13 @@ fn phase(re: &[f32], im: &[f32], delta: &mut [f32], timing: &mut GhostTiming,
             }
         }
     }
-    for i in pad+100..end-100 {
+    let mut first = pad+100;
+    #[cfg(target_arch = "x86_64")]
+    if fast && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: CPU features checked here, slice bounds checked in rotate.
+        first = unsafe { avx2::rotate(re, im, delta, d, pulse, first, end-100) };
+    }
+    for i in first..end-100 {
         let rotate = |a: f32| {
             let (s,c) = a.sin_cos();
             re[i]*(c-1.0)-im[i]*s
@@ -327,7 +339,8 @@ impl GhostRemove {
         -> anyhow::Result<()>
     {
         let Workspace { input, re, im, delta, spectrum, product, scratch, tile, .. } = work;
-        for lo in (MARGIN..N-MARGIN).step_by(VALID) {
+        let pad = if input.len() == N { MARGIN } else { BORDER };
+        for lo in (pad..input.len()-pad).step_by(VALID) {
             let now = Instant::now();
             tile.copy_from_slice(&input[lo-BORDER..lo+VALID+BORDER]);
             self.forward.process_with_scratch(tile, spectrum, scratch)?;
@@ -523,4 +536,5 @@ mod tests {
         assert_eq!(gain[i-15360],1.0);
     }
 }
+
 

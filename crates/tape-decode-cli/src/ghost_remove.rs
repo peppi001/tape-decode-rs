@@ -2,7 +2,7 @@
 use crate::reader::SampleSource;
 use anyhow::{bail, Result};
 use rayon::prelude::*;
-use tape_decode::ghost_remove::{GhostRemove, GhostTiming, HALO, PAYLOAD};
+use tape_decode::ghost_remove::{GhostBatch, GhostRemove, GhostTiming, HALO, PAYLOAD};
 use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 use std::time::{Duration, Instant};
 
@@ -60,6 +60,7 @@ fn batch_size() -> usize {
 pub struct FilteredSource {
     source: Box<dyn SampleSource>,
     filter: GhostRemove,
+    scratch: GhostBatch,
     batch: usize,
     profile: Option<Profile>,
     // At refill, the first HALO entries are history. The rest is lookahead.
@@ -80,6 +81,7 @@ impl FilteredSource {
         Self {
             source,
             filter: GhostRemove::default(),
+            scratch: GhostBatch::default(),
             batch: batch_size(),
             profile: tracing::enabled!(target: "ghost_remove", tracing::Level::DEBUG).then(Profile::default),
             raw: vec![0.0; HALO],
@@ -127,6 +129,7 @@ impl FilteredSource {
         // reads there, and whenever we lack a complete right halo at EOF.
         let overlap = available == self.batch + HALO && self.source.is_seekable();
         let filter = &self.filter;
+        let scratch = &mut self.scratch;
         let raw = &self.raw;
         let profile = &mut self.profile;
         let ready = &mut self.ready;
@@ -145,7 +148,7 @@ impl FilteredSource {
                     }
                     (result, start.map(|t| t.elapsed()))
                 },
-                || Self::filter_batch(filter, raw, ready, profile),
+                || Self::filter_batch(filter, raw, ready, profile, scratch),
             );
             filtered?;
             if let (Some(p), Some(elapsed)) = (profile.as_mut(), elapsed) {
@@ -154,7 +157,7 @@ impl FilteredSource {
             std::mem::swap(&mut self.raw, &mut self.next);
             self.prefetched = Some(result);
         } else {
-            Self::filter_batch(filter, raw, ready, profile)?;
+            Self::filter_batch(filter, raw, ready, profile, scratch)?;
             self.raw.copy_within(n..HALO + available, 0);
             self.raw.truncate(HALO + available - n);
         }
@@ -175,8 +178,23 @@ impl FilteredSource {
         raw: &[f32],
         ready: &mut [f32],
         profile: &mut Option<Profile>,
+        scratch: &mut GhostBatch,
     ) -> Result<()> {
         let n = ready.len();
+        if filter.shared_pass() {
+            let start = Instant::now();
+            let timing = scratch.process(filter, &raw[..n+2*HALO], ready)?;
+            if let Some(p) = profile {
+                p.parallel += start.elapsed();
+                p.work.h += timing.h;
+                p.work.z += timing.z;
+                p.work.t += timing.t;
+                p.work.fft += timing.fft;
+                p.work.ifft += timing.ifft;
+                p.work.fm += timing.fm;
+            }
+            return Ok(());
+        }
         let chunks = ready.par_chunks_mut(PAYLOAD).enumerate();
         if let Some(p) = profile {
             p.blocks.resize(n.div_ceil(PAYLOAD), GhostTiming::default());
@@ -347,3 +365,4 @@ mod tests {
         }
     }
 }
+
