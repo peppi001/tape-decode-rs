@@ -357,25 +357,61 @@ impl GhostRemove {
     fn tiled(&self, work: &mut Workspace, t: &mut GhostTiming, with_fir: bool)
         -> anyhow::Result<()>
     {
+        self.tiles(work,t,with_fir,None,None)
+    }
+
+    // The batch reader can provide contiguous input directly. During the
+    // envelope pass consume the valid inverse samples while still in cache.
+    fn tiles(&self, work: &mut Workspace, t: &mut GhostTiming, with_fir: bool,
+             source: Option<&[f32]>, mut output: Option<(usize,&mut [f32],&mut [f32])>)
+        -> anyhow::Result<()>
+    {
         let Workspace { input, re, im, delta, spectrum, product, scratch, tile, .. } = work;
         let pad = if input.len() == N { MARGIN } else { BORDER };
         for lo in (pad..input.len()-pad).step_by(VALID) {
             let now = Instant::now();
-            tile.copy_from_slice(&input[lo-BORDER..lo+VALID+BORDER]);
+            let span = lo-BORDER..lo+VALID+BORDER;
+            let x = &source.unwrap_or(input)[span.clone()];
+            if output.is_some() {
+                for ((dst,&v),&d) in tile.iter_mut().zip(x).zip(&delta[span]) {
+                    *dst = v+d;
+                }
+            } else {
+                tile.copy_from_slice(x);
+            }
             self.forward.process_with_scratch(tile, spectrum, scratch)?;
             t.fft += now.elapsed();
             let now = Instant::now();
-            let mut apply = |kernel: &[C], out: &mut [f32]| -> anyhow::Result<()> {
+            let mut inverse = |kernel: &[C], tile: &mut [f32]| -> anyhow::Result<()> {
                 for ((dst, &v), &k) in product.iter_mut().zip(spectrum.iter()).zip(kernel) {
                     *dst = v*k;
                 }
                 self.inverse.process_with_scratch(product, tile, scratch)?;
-                out[lo..lo+VALID].copy_from_slice(&tile[BORDER..BORDER+VALID]);
                 Ok(())
             };
-            apply(&self.real, re)?;
-            apply(&self.imag, im)?;
-            if with_fir { apply(&self.equalizer, delta)?; }
+            if let Some((offset, carrier, filtered)) = output.as_mut() {
+                let left = lo.max(*offset);
+                let right = (lo+VALID).min(*offset+carrier.len());
+                if left >= right { continue; }
+                let dest = left-*offset..right-*offset;
+                let src = BORDER+left-lo..BORDER+right-lo;
+                let r = &mut carrier[dest.clone()];
+                inverse(&self.real, tile)?;
+                r.copy_from_slice(&tile[src.clone()]);
+                inverse(&self.imag, tile)?;
+                for ((dst,&v),&q) in filtered[dest].iter_mut().zip(r.iter()).zip(&tile[src]) {
+                    *dst = (v*v+q*q).sqrt();
+                }
+            } else {
+                inverse(&self.real, tile)?;
+                re[lo..lo+VALID].copy_from_slice(&tile[BORDER..BORDER+VALID]);
+                inverse(&self.imag, tile)?;
+                im[lo..lo+VALID].copy_from_slice(&tile[BORDER..BORDER+VALID]);
+                if with_fir {
+                    inverse(&self.equalizer, tile)?;
+                    delta[lo..lo+VALID].copy_from_slice(&tile[BORDER..BORDER+VALID]);
+                }
+            }
             t.ifft += now.elapsed();
         }
         Ok(())

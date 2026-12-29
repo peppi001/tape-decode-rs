@@ -54,7 +54,10 @@ impl Drop for Profile {
 // Several blocks per worker reduce idle time at the refill barrier. Keep
 // bounded read-ahead even on large machines, always in complete payloads.
 fn batch_size() -> usize {
-    (2 * rayon::current_num_threads()).clamp(8, 48) * PAYLOAD
+    let workers = rayon::current_num_threads();
+    let blocks = std::env::var("TAPE_DECODE_GHOST_BATCH_BLOCKS")
+        .ok().and_then(|v| v.parse::<usize>().ok()).filter(|v| (4..=48).contains(v));
+    blocks.unwrap_or_else(|| (2*workers).clamp(8,48)) * PAYLOAD
 }
 
 // One bounded read is allowed in flight. Its source and buffer are returned
@@ -69,7 +72,7 @@ struct ReadAhead {
 pub struct FilteredSource {
     source: Option<Box<dyn SampleSource>>,
     seekable: bool,
-    input_pool: Option<rayon::ThreadPool>,
+    async_input: bool,
     filter: GhostRemove,
     scratch: GhostBatch,
     batch: usize,
@@ -90,20 +93,13 @@ pub struct FilteredSource {
 impl FilteredSource {
     pub fn new(source: Box<dyn SampleSource>) -> Self {
         let seekable = source.is_seekable();
-        // Keep the nested lossless packet jobs off the RF transform pool.
-        // Fall back to synchronous reads if no private workers are available.
-        let workers = std::env::var("TAPE_DECODE_GHOST_PREFETCH_THREADS")
-            .ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(4).min(8);
-        let input_pool = if seekable && workers > 0 {
-            rayon::ThreadPoolBuilder::new().num_threads(workers)
-                .thread_name(|i| format!("ghost-input-{i}")).build().ok()
-        } else {
-            None
-        };
+        // A regular file can be read one batch ahead by the same workers
+        // used for filtering. Do not block a Rayon worker waiting for itself.
+        let async_input = seekable && rayon::current_thread_index().is_none();
         Self {
             source: Some(source),
             seekable,
-            input_pool,
+            async_input,
             filter: GhostRemove::default(),
             scratch: GhostBatch::default(),
             batch: batch_size(),
@@ -125,7 +121,18 @@ impl FilteredSource {
 
     fn receive(&mut self) -> Result<Option<Result<usize>>> {
         let Some(rx) = self.prefetched.take() else { return Ok(None) };
-        let read = rx.recv().map_err(|_| anyhow::anyhow!("Ghost RF input worker stopped"))?;
+        let read = if rayon::current_thread_index().is_none() {
+            rx.recv().map_err(|_| anyhow::anyhow!("Ghost RF input worker stopped"))?
+        } else {
+            // A caller can move the source after the initial read.
+            loop {
+                match rx.try_recv() {
+                    Ok(read) => break read,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => bail!("Ghost RF input worker stopped"),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => { rayon::yield_now(); }
+                }
+            }
+        };
         self.source = Some(read.source);
         self.next = read.next;
         if let Some(p) = &mut self.profile { p.input += read.elapsed; }
@@ -166,14 +173,14 @@ impl FilteredSource {
             return Ok(false);
         }
         self.ready.resize(n, 0.0);
-        if let Some(pool) = self.input_pool.as_ref().filter(|_| available == self.batch + HALO) {
+        if self.async_input && available == self.batch + HALO && rayon::current_thread_index().is_none() {
             let mut next = std::mem::take(&mut self.next);
             next.resize(self.batch+2*HALO, 0.0);
             next[..2*HALO].copy_from_slice(&self.raw[n..n+2*HALO]);
             let mut source = self.source.take().expect("idle source");
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
             self.prefetched = Some(rx);
-            pool.spawn(move || {
+            rayon::spawn(move || {
                 let start = Instant::now();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     source.read_rf(&mut next[2*HALO..])
@@ -367,7 +374,7 @@ mod tests {
         let n = serial.read(&mut expected).unwrap();
         assert_eq!(n, 4 * PAYLOAD + 53);
         assert_eq!(pipeline.read(&mut actual[..7]).unwrap(), 7);
-        assert_eq!(pipeline.prefetched.is_some(), pipeline.input_pool.is_some());
+        assert_eq!(pipeline.prefetched.is_some(), pipeline.async_input);
         pipeline.seek_samples(0).unwrap();
         assert!(pipeline.prefetched.is_none());
         assert_eq!(pipeline.read(&mut actual).unwrap(), n);
@@ -403,6 +410,18 @@ mod tests {
         assert_eq!(src.read_paired(&mut first, &mut raw).unwrap(), PAYLOAD);
         assert!(raw.iter().all(|&x| x == 0.0625));
         assert!(src.read(&mut first[..1]).unwrap_err().to_string().contains("intentional"));
+    }
+
+    #[test]
+    fn one_worker_can_read_without_waiting_on_its_own_queue() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        pool.install(|| {
+            let mut s = FilteredSource::new(Box::new(Input(0)));
+            s.batch = PAYLOAD;
+            let mut data = vec![0.0; PAYLOAD+1];
+            assert_eq!(s.read(&mut data).unwrap(), data.len());
+            assert!(s.prefetched.is_none());
+        });
     }
 
     #[test]

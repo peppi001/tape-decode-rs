@@ -37,10 +37,15 @@ impl GhostRemove {
             let lo = pos.saturating_sub(OFFSET);
             let skip = OFFSET.saturating_sub(pos);
             let count = (LEN-skip).min(raw.len()-lo);
-            w.input[..skip].fill(0.0);
-            w.input[skip..skip+count].copy_from_slice(&raw[lo..lo+count]);
-            w.input[skip+count..].fill(0.0);
-            self.tiled(w, &mut t, true)?;
+            let source = if count == LEN {
+                Some(&raw[lo..lo+LEN])
+            } else {
+                w.input[..skip].fill(0.0);
+                w.input[skip..skip+count].copy_from_slice(&raw[lo..lo+count]);
+                w.input[skip+count..].fill(0.0);
+                None
+            };
+            self.tiles(w, &mut t, true, source, None)?;
             t.h = start.elapsed();
             let start = Instant::now();
             phase(&w.re, &w.im, &mut w.delta, &mut t, &mut w.phase, true);
@@ -50,13 +55,8 @@ impl GhostRemove {
             for ((x,&r),&q) in original.iter_mut().zip(&w.re[range.clone()]).zip(&w.im[range.clone()]) {
                 *x = (r*r+q*q).sqrt();
             }
-            correction.copy_from_slice(&w.delta[range.clone()]);
-            for (x,&v) in w.input.iter_mut().zip(&w.delta) { *x += v; }
-            self.tiled(w, &mut t, false)?;
-            carrier.copy_from_slice(&w.re[range.clone()]);
-            for ((x,&r),&q) in filtered.iter_mut().zip(carrier.iter()).zip(&w.im[range]) {
-                *x = (r*r+q*q).sqrt();
-            }
+            correction.copy_from_slice(&w.delta[range]);
+            self.tiles(w, &mut t, false, source, Some((OFFSET,carrier,filtered)))?;
             t.t = start.elapsed();
             Ok(t)
         })
