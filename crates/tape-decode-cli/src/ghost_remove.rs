@@ -40,7 +40,7 @@ impl Profile {
             fields, ms(self.input), ms(self.parallel), ms(self.pipeline), wait(&self.waits.data_ns),
             wait(&self.waits.demand_ns), rayon::current_num_threads());
         tracing::debug!(target: "ghost_remove",
-            "Ghost work (sum of worker ms/field): H {:.3}, Z {:.3}, T {:.3}, including FFT {:.3}, IFFT {:.3}, FM/atan2 {:.3}",
+            "Ghost work (sum of worker ms/field): analysis {:.3}, phase {:.3}, levels {:.3}, including FFT {:.3}, IFFT {:.3}, FM/atan2 {:.3}",
             ms(t.h), ms(t.z), ms(t.t), ms(t.fft), ms(t.ifft), ms(t.fm));
     }
 }
@@ -54,7 +54,7 @@ impl Drop for Profile {
 // Several blocks per worker reduce idle time at the refill barrier. Keep
 // bounded read-ahead even on large machines, always in complete payloads.
 fn batch_size() -> usize {
-    (3 * rayon::current_num_threads()).clamp(16, 96) * PAYLOAD
+    (2 * rayon::current_num_threads()).clamp(8, 48) * PAYLOAD
 }
 
 pub struct FilteredSource {

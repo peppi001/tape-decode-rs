@@ -128,28 +128,21 @@ tape-decode decode --profile PAL_VHS --frequency 40 --input-format flac \
   --metadata-out trial.tbc.json capture.flac
 ```
 
-The switch applies H, protected S5, T, M1 and M2 to the shared RF stream before FM demodulation.
-H corrects rising-edge overshoot. S5 estimates a phase correction from local
-carrier frequency, amplitude and nearby PAL lines, with a second pass for
-narrow bright contours. A low-frequency guard reduces black horizontal streaks
-at unstable rising edges. T applies RF conditioning, adaptive sideband balance
-and sync protection. M1 uses nearby lines and post-T quadrature to reduce
-residual bright outlines. M2 detects sustained transitions across nearby PAL
-lines and estimates a final RF phase correction for bright flecks and damaged
-thin dark contours. It attenuates corrections for unfamiliar waveforms.
-Clusters of short transitions on multiple PAL lines reduce S5, M1 and M2
-corrections. The densest clusters bypass restoration to protect fine text.
-M2 also checks the local carrier excursion before treating an isolated edge.
-Both luma and chroma receive the result.
+The switch runs the Plateau equalizer on the raw RF stream before FM
+demodulation. It combines a fixed FIR, phase correction from local carrier
+frequency and separate responses for falling, rising and short bright
+transitions. Overlapping windows match the mean RF envelope. Both luma
+and chroma receive the result. The dropout detector retains the original RF.
 
-S5, M1 and M2 use fixed coefficients fitted to one PAL VHS recording. They can soften
-real detail or overcorrect bright edges on other material. Compare moving
-edges and fine highlights before committing to a full decode. The models are
-built into the decoder. No Python, external model file or extra option is
-needed. Use the original capture without a separate preprocessing pass.
-The experimental path rounds internally to the same signed 16-bit grid as
-the test captures and reports output overflow instead of silently clipping.
-Other restoration switches remain independent.
+Unlike the offline reference, the streaming filter needs no preliminary
+decode. A sustained collapse of the original RF envelope suppresses the
+correction with a four-line margin and a two-line fade. These margins and
+the level matching grid can differ from the offline result. Output is rounded
+and saturated on the signed 16-bit grid.
+
+The built-in coefficients were tuned on one recording. Check fine detail,
+moving edges and bright highlights on other tapes. Use the original capture
+without separate preprocessing. Other restoration switches remain independent.
 
 For a performance trace, prefix the same decode command with
 `RUST_LOG=info,ghost_remove=debug` on Linux. With no RUST_LOG override,
@@ -158,15 +151,8 @@ For a performance trace, prefix the same decode command with
 Read-ahead can put these counts ahead of the writer. For seekable files the next input read
 overlaps filtering. Use pipeline wall for combined elapsed time, since
 input and parallel wall can overlap. Decoder wait sums time blocked on RF data across MT
-workers, while reader idle measures waits for demand. H (including S5), Z and T (including M1/M2) sum worker
-times. FFT, IFFT and FM (including atan2) are already included in those stages.
-
-On x86-64, ghost removal automatically tests AVX2/FMA against the host
-scalar FM calculation. Missing CPU features or a failed startup check leave
-the scalar implementation active. The vector path also falls back to scalar
-atan2 for exceptional carrier angles and uncertain rounding. Look for
-`Ghost FM` in the debug trace. For a comparison run with the same binary,
-prefix the command with `TAPE_DECODE_GHOST_SCALAR=1` to force scalar FM.
+workers, while reader idle measures waits for demand. Analysis, phase and level matching
+sum worker times. FFT, IFFT and FM are included in those stages.
 
 ### Manual FIR
 
