@@ -65,25 +65,31 @@ impl GhostRemove {
 
 // Reduce independent windows together so the CPU can overlap their
 // dependency chains. Keep each sum in its original left-to-right f32 order.
-fn envelope_levels(x: &[f32], y: &[f32]) -> [f32; 4] {
+fn envelope_levels(x: &[f32], y: &[f32]) -> ([f32; 4], f32) {
     assert_eq!(x.len(), 5 * STEP);
     assert_eq!(x.len(), y.len());
     let mut before = [0.0_f32; 4];
     let mut after = [0.0_f32; 4];
+    // The dropout reference starts at the second window. Accumulate
+    // its prefix alongside the independent level sums, reusing x loads.
+    let mut reference = -0.0_f32;
     for i in 0..2*STEP {
+        reference += x[i+STEP];
         for j in 0..4 {
             before[j] += x[i+j*STEP];
             after[j] += y[i+j*STEP];
         }
     }
-    std::array::from_fn(|j| {
+    for &v in &x[3*STEP..4*STEP] { reference += v; }
+    let levels = std::array::from_fn(|j| {
         let den = after[j] / (2*STEP) as f32;
         if den > 1e-10 {
             ((before[j] / (2*STEP) as f32)/den).clamp(0.75,1.25)-1.0
         } else {
             0.0
         }
-    })
+    });
+    (levels, reference / PAYLOAD as f32)
 }
 
 impl GhostBatch {
@@ -124,7 +130,7 @@ impl GhostBatch {
                 let start = Instant::now();
                 let base = index*PAYLOAD;
                 let lo = base+HALO;
-                let levels = if dest.len() == PAYLOAD {
+                let (levels,reference) = if dest.len() == PAYLOAD {
                     let span = lo-STEP..lo+PAYLOAD+STEP;
                     envelope_levels(&original[span.clone()], &filtered[span])
                 } else {
@@ -137,13 +143,13 @@ impl GhostBatch {
                             *level = (mean(&original[range])/den).clamp(0.75,1.25)-1.0;
                         }
                     }
-                    levels
+                    (levels,mean(&original[lo..lo+dest.len()]))
                 };
                 GAIN.with(|slot| -> anyhow::Result<()> {
                     let mut buf = slot.borrow_mut();
                     buf.resize(N,1.0);
                     let env = &original[base..(base+N).min(n)];
-                    let guarded = protection(env,mean(&original[lo..lo+dest.len()]), &mut buf);
+                    let guarded = protection(env,reference, &mut buf);
                     for (k, part) in dest.chunks_mut(STEP).enumerate() {
                         let j = lo+k*STEP;
                         let range = j..j+part.len();
@@ -183,7 +189,9 @@ mod tests {
     fn interleaved_levels_keep_scalar_bits() {
         let x: Vec<_> = (0..5*STEP).map(|i| (i%157) as f32/113.0).collect();
         let y: Vec<_> = (0..5*STEP).map(|i| (i%131) as f32/101.0).collect();
-        for (i, v) in envelope_levels(&x,&y).iter().enumerate() {
+        let (levels,reference) = envelope_levels(&x,&y);
+        assert_eq!(reference.to_bits(),mean(&x[STEP..4*STEP]).to_bits());
+        for (i, v) in levels.iter().enumerate() {
             let r = i*STEP..(i+2)*STEP;
             let expected = (mean(&x[r.clone()])/mean(&y[r])).clamp(0.75,1.25)-1.0;
             assert_eq!(v.to_bits(), expected.to_bits());

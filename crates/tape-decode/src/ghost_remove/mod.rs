@@ -248,6 +248,11 @@ fn scalar_sample(re: &[f32], im: &[f32], i: usize) -> f32 {
 
 fn phase(re: &[f32], im: &[f32], delta: &mut [f32], timing: &mut GhostTiming,
          buf: &mut PhaseBuffers, fast: bool) {
+    phase_blocks::<1024>(re, im, delta, timing, buf, fast);
+}
+
+fn phase_blocks<const BLOCK: usize>(re: &[f32], im: &[f32], delta: &mut [f32],
+    timing: &mut GhostTiming, buf: &mut PhaseBuffers, fast: bool) {
     let start = Instant::now();
     let PhaseBuffers { d, u, f, pulse, peaks, used } = buf;
     let pad = if re.len() != N { BORDER } else if fast { MARGIN } else { 0 };
@@ -279,28 +284,31 @@ fn phase(re: &[f32], im: &[f32], delta: &mut [f32], timing: &mut GhostTiming,
     }
     timing.fm = start.elapsed();
     events(f, pulse, peaks, used);
+    let mut first = pad+100;
     #[cfg(target_arch = "x86_64")]
     if fast && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-        // SAFETY: features checked above, the helper checks slice bounds.
-        let first = unsafe { avx2::accumulate(u, d, pad+100, end-100) };
-        for i in first..end-100 {
-            d[i] = 0.0;
-            for k in 0..LINEAR.len() {
-                let v = u[i+6-5*k];
-                d[i] += LINEAR[k]*v + QUADRATIC[k]*(v*v);
+        // Consume each block of tap sums while it is still in L1. A multiple
+        // of 32 keeps both SIMD groupings and both scalar tails unchanged.
+        while first < end-100 {
+            let stop = (first+BLOCK).min(end-100);
+            // SAFETY: CPU features checked here, bounds checked by both helpers.
+            let tail = unsafe { avx2::accumulate(u, d, first, stop) };
+            for i in tail..stop {
+                d[i] = 0.0;
+                for k in 0..LINEAR.len() {
+                    let v = u[i+6-5*k];
+                    d[i] += LINEAR[k]*v + QUADRATIC[k]*(v*v);
+                }
             }
+            // SAFETY: as above. Only the last block can have a scalar tail.
+            first = unsafe { avx2::rotate(re, im, delta, d, pulse, first, stop) };
+            if first < stop { break; }
         }
     } else {
         accumulate_scalar(d, u, pad, end);
     }
     #[cfg(not(target_arch = "x86_64"))]
     accumulate_scalar(d, u, pad, end);
-    let mut first = pad+100;
-    #[cfg(target_arch = "x86_64")]
-    if fast && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
-        // SAFETY: CPU features checked here, slice bounds checked in rotate.
-        first = unsafe { avx2::rotate(re, im, delta, d, pulse, first, end-100) };
-    }
     for i in first..end-100 {
         let rotate = |a: f32| {
             let (s,c) = a.sin_cos();
@@ -357,6 +365,19 @@ fn fill_gain(env: &[f32], reference: f32, gain: &mut [f32]) -> bool {
         }
     }
     true
+}
+
+// The right overlap is overwritten by the next valid region. Preserve
+// both exterior margins, including the zero padding used by the FIR pass.
+fn store_tile(dst: &mut [f32], saved: &mut [f32], last: bool,
+              inverse: impl FnOnce(&mut [f32]) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    let edge = SMALL-BORDER;
+    saved[..BORDER].copy_from_slice(&dst[..BORDER]);
+    if last { saved[BORDER..2*BORDER].copy_from_slice(&dst[edge..]); }
+    let result = inverse(dst);
+    dst[..BORDER].copy_from_slice(&saved[..BORDER]);
+    if last { dst[edge..].copy_from_slice(&saved[BORDER..2*BORDER]); }
+    result
 }
 
 impl GhostRemove {
@@ -425,14 +446,16 @@ impl GhostRemove {
                     *dst = (v*v+q*q).sqrt();
                 }
             } else {
-                inverse(&self.real, tile)?;
-                re[lo..lo+VALID].copy_from_slice(&tile[BORDER..BORDER+VALID]);
-                inverse(&self.imag, tile)?;
-                im[lo..lo+VALID].copy_from_slice(&tile[BORDER..BORDER+VALID]);
-                if with_fir {
-                    inverse(&self.equalizer, tile)?;
-                    delta[lo..lo+VALID].copy_from_slice(&tile[BORDER..BORDER+VALID]);
-                }
+                // Write the inverse directly to its final position. Only
+                // the overlap at the left and the final right edge survive.
+                let last = lo+VALID == input.len()-pad;
+                let mut store = |kernel: &[C], dst: &mut [f32]| {
+                    store_tile(&mut dst[lo-BORDER..lo+VALID+BORDER],tile,last,
+                               |out| inverse(kernel,out))
+                };
+                store(&self.real,re)?;
+                store(&self.imag,im)?;
+                if with_fir { store(&self.equalizer,delta)?; }
             }
             t.ifft += now.elapsed();
         }
@@ -533,6 +556,42 @@ impl GhostRemove {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_phase_matches_single_pass_before_quantization() {
+        let filter = GhostRemove::plan(true);
+        let mut seed = 391_u32;
+        for len in [7*VALID+2*BORDER,N] {
+            let mut w = Workspace::sized(&filter,len);
+            for v in &mut w.input {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *v = (seed as i32 as f32) / 2147483648.0;
+            }
+            w.input[15800..17500].fill(0.0);
+            let mut t = GhostTiming::default();
+            filter.tiled(&mut w,&mut t,true).unwrap();
+            let mut reference = w.delta.clone();
+            phase_blocks::<N>(&w.re,&w.im,&mut reference,&mut t,&mut w.phase,true);
+            phase(&w.re,&w.im,&mut w.delta,&mut t,&mut w.phase,true);
+            assert!(reference.iter().zip(w.delta).all(|(a,b)| a.to_bits()==b.to_bits()));
+        }
+    }
+
+    #[test]
+    fn direct_tiles_match_copy_including_outer_margins() {
+        for (len,pad) in [(7*VALID+2*BORDER,BORDER),(N,MARGIN)] {
+            let mut reference = vec![-0.0f32;len];
+            let mut actual = reference.clone();
+            let mut saved = vec![0.0;SMALL];
+            for lo in (pad..len-pad).step_by(VALID) {
+                let tile: Vec<_> = (0..SMALL).map(|i| (lo*11+i) as f32).collect();
+                reference[lo..lo+VALID].copy_from_slice(&tile[BORDER..SMALL-BORDER]);
+                store_tile(&mut actual[lo-BORDER..lo+VALID+BORDER], &mut saved,
+                    lo+VALID == len-pad, |out| { out.copy_from_slice(&tile); Ok(()) }).unwrap();
+            }
+            assert!(reference.iter().zip(actual).all(|(a,b)| a.to_bits()==b.to_bits()));
+        }
+    }
 
     #[test]
     fn fast_is_default_with_full_transform_override() {
