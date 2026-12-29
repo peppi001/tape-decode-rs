@@ -42,11 +42,15 @@ pub struct GhostRemove {
 
 impl Default for GhostRemove {
     fn default() -> Self {
-        Self::plan(std::env::var("TAPE_DECODE_GHOST_FAST").as_deref() == Ok("1"))
+        Self::plan(Self::fast_enabled(std::env::var("TAPE_DECODE_GHOST_FAST").ok().as_deref()))
     }
 }
 
 impl GhostRemove {
+    fn fast_enabled(setting: Option<&str>) -> bool {
+        setting != Some("0")
+    }
+
     fn plan(fast: bool) -> Self {
         let size = if fast { SMALL } else { N };
         let mut planner = RealFftPlanner::<f32>::new();
@@ -439,6 +443,13 @@ impl GhostRemove {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_is_default_with_full_transform_override() {
+        assert!(GhostRemove::fast_enabled(None));
+        assert!(GhostRemove::fast_enabled(Some("1")));
+        assert!(!GhostRemove::fast_enabled(Some("0")));
+    }
 
     #[test]
     fn short_bright_run_matches_python() {
