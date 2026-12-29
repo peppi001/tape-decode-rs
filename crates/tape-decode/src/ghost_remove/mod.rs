@@ -1,6 +1,15 @@
 //! Streaming version of the 40 MS/s PAL VHS Plateau RF equalizer.
 //! The two phase terms are independent additive corrections to the original RF.
 mod model;
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+
+// 22 valid intervals cover every level window plus over 3900 samples of
+// context per side. The largest filter has 192 samples of support per side.
+const SMALL: usize = 8192;
+const BORDER: usize = 192;
+const VALID: usize = SMALL - 2*BORDER;
+const MARGIN: usize = (N - 22*VALID)/2;
 use model::*;
 use num_complex::Complex32 as C;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
@@ -33,13 +42,20 @@ pub struct GhostRemove {
 
 impl Default for GhostRemove {
     fn default() -> Self {
+        Self::plan(std::env::var("TAPE_DECODE_GHOST_FAST").as_deref() == Ok("1"))
+    }
+}
+
+impl GhostRemove {
+    fn plan(fast: bool) -> Self {
+        let size = if fast { SMALL } else { N };
         let mut planner = RealFftPlanner::<f32>::new();
-        let forward = planner.plan_fft_forward(N);
-        let inverse = planner.plan_fft_inverse(N);
+        let forward = planner.plan_fft_forward(size);
+        let inverse = planner.plan_fft_inverse(size);
         let response = |taps: &[f32]| {
-            let mut x = vec![0.0; N];
+            let mut x = vec![0.0; size];
             for (i, &v) in taps.iter().enumerate() {
-                x[(N + i - taps.len() / 2) % N] = v / N as f32;
+                x[(size + i - taps.len() / 2) % size] = v / size as f32;
             }
             let mut spectrum = forward.make_output_vec();
             forward.process(&mut x, &mut spectrum).unwrap();
@@ -110,6 +126,7 @@ struct Workspace {
     delta: Vec<f32>,
     original: Vec<f32>,
     phase: PhaseBuffers,
+    tile: Vec<f32>,
     spectrum: Vec<C>,
     product: Vec<C>,
     scratch: Vec<C>,
@@ -135,6 +152,7 @@ impl Workspace {
                 d: signal(), u: signal(), f: signal(), pulse: signal(),
                 peaks: Vec::new(), used: vec![false; N],
             },
+            tile: vec![0.0; SMALL],
             spectrum: filter.forward.make_output_vec(),
             product: filter.inverse.make_input_vec(),
             scratch: vec![C::default(); size],
@@ -152,12 +170,15 @@ fn events(f: &[f32], angle: &mut [f32], peaks: &mut Vec<(f32, usize)>, used: &mu
         let slope = |i: usize| sign * (f[i+6]-f[i-6]);
         peaks.clear();
         let mut i = 151;
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: checked at runtime. The helper validates the slice size.
+            i = unsafe { avx2::collect(f, sign, peaks) };
+        }
         while i < N-210 {
             let h = slope(i);
             if h >= 0.78 && h > slope(i-1) {
-                let left = i;
-                while i < N-210 && slope(i+1) == h { i += 1; }
-                if h > slope(i+1) { peaks.push((h, (left+i)/2)); }
+                record_peak(f, sign, i, h, peaks);
             }
             i += 1;
         }
@@ -180,34 +201,71 @@ fn events(f: &[f32], angle: &mut [f32], peaks: &mut Vec<(f32, usize)>, used: &mu
     }
 }
 
-fn phase(re: &[f32], im: &[f32], delta: &mut [f32], timing: &mut GhostTiming, buf: &mut PhaseBuffers) {
+fn record_peak(f: &[f32], sign: f32, i: usize, h: f32, peaks: &mut Vec<(f32, usize)>) {
+    let slope = |j: usize| sign * (f[j+6]-f[j-6]);
+    let mut right = i;
+    while right < N-210 && slope(right+1) == h { right += 1; }
+    if h > slope(right+1) { peaks.push((h, (i+right)/2)); }
+}
+
+fn scalar_sample(re: &[f32], im: &[f32], i: usize) -> f32 {
+    (im[i]*re[i-1]-re[i]*im[i-1]).atan2(re[i]*re[i-1]+im[i]*im[i-1])
+}
+
+fn phase(re: &[f32], im: &[f32], delta: &mut [f32], timing: &mut GhostTiming,
+         buf: &mut PhaseBuffers, fast: bool) {
     let start = Instant::now();
     let PhaseBuffers { d, u, f, pulse, peaks, used } = buf;
-    d[0] = 0.0;
-    for i in 1..N {
-        d[i] = (im[i]*re[i-1]-re[i]*im[i-1]).atan2(re[i]*re[i-1]+im[i]*im[i-1]);
+    let pad = if fast { MARGIN } else { 0 };
+    let end = N-pad;
+    d[pad] = 0.0;
+    let mut from = pad+1;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if fast && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: both features are checked. All buffers have N samples.
+            unsafe { avx2::frequency(re, im, d) };
+            from = end;
+        }
     }
-    for i in 4..N-3 {
-        let sum = d[i-3..=i+3].iter().sum::<f32>();
-        u[i] = (sum*(6.3662/7.0)-4.45).clamp(-1.2, 1.4);
-        f[i] = (sum+d[i-4])*(6.3662/8.0);
+    for i in from..end { d[i] = scalar_sample(re, im, i); }
+    // Compute eight adjacent windows together, preserving the original
+    // left-to-right f32 additions within each lane.
+    let mut i = pad+4;
+    while i+8 <= end-3 {
+        let mut sums = [0.0_f32; 8];
+        for offset in 0..7 {
+            let base = i-3+offset;
+            for (s, &v) in sums.iter_mut().zip(&d[base..base+8]) { *s += v; }
+        }
+        for (lane, sum) in sums.into_iter().enumerate() {
+            let j = i+lane;
+            u[j] = (sum*(6.3662/7.0)-4.45).clamp(-1.2, 1.4);
+            f[j] = (sum+d[j-4])*(6.3662/8.0);
+        }
+        i += 8;
+    }
+    for j in i..end-3 {
+        let sum = d[j-3..=j+3].iter().sum::<f32>();
+        u[j] = (sum*(6.3662/7.0)-4.45).clamp(-1.2, 1.4);
+        f[j] = (sum+d[j-4])*(6.3662/8.0);
     }
     timing.fm = start.elapsed();
     events(f, pulse, peaks, used);
     // Keep the delayed samples and accumulator in L1 across all 13 taps.
     // The accumulation order for each sample is identical to the reference.
     const TILE: usize = 2048;
-    for (block, tile) in d[100..N-100].chunks_mut(TILE).enumerate() {
+    for (block, tile) in d[pad+100..end-100].chunks_mut(TILE).enumerate() {
         tile.fill(0.0);
         for k in 0..LINEAR.len() {
-            let src = block*TILE + 106-5*k;
+            let src = pad + block*TILE + 106-5*k;
             let source = &u[src..src+tile.len()];
             for (a, &v) in tile.iter_mut().zip(source) {
                 *a += LINEAR[k]*v + QUADRATIC[k]*(v*v);
             }
         }
     }
-    for i in 100..N-100 {
+    for i in pad+100..end-100 {
         let rotate = |a: f32| {
             let (s,c) = a.sin_cos();
             re[i]*(c-1.0)-im[i]*s
@@ -266,9 +324,40 @@ fn fill_gain(env: &[f32], reference: f32, gain: &mut [f32]) -> bool {
 }
 
 impl GhostRemove {
+    // Overlap-save on the interior only. Both passes use the same timeline
+    // as the full FFT. Never feed an inverse transform back into the input.
+    fn tiled(&self, work: &mut Workspace, t: &mut GhostTiming, with_fir: bool)
+        -> anyhow::Result<()>
+    {
+        let Workspace { input, re, im, delta, spectrum, product, scratch, tile, .. } = work;
+        for lo in (MARGIN..N-MARGIN).step_by(VALID) {
+            let now = Instant::now();
+            tile.copy_from_slice(&input[lo-BORDER..lo+VALID+BORDER]);
+            self.forward.process_with_scratch(tile, spectrum, scratch)?;
+            t.fft += now.elapsed();
+            let now = Instant::now();
+            let mut apply = |kernel: &[C], out: &mut [f32]| -> anyhow::Result<()> {
+                for ((dst, &v), &k) in product.iter_mut().zip(spectrum.iter()).zip(kernel) {
+                    *dst = v*k;
+                }
+                self.inverse.process_with_scratch(product, tile, scratch)?;
+                out[lo..lo+VALID].copy_from_slice(&tile[BORDER..BORDER+VALID]);
+                Ok(())
+            };
+            apply(&self.real, re)?;
+            apply(&self.imag, im)?;
+            if with_fir { apply(&self.equalizer, delta)?; }
+            t.ifft += now.elapsed();
+        }
+        Ok(())
+    }
+
     fn analyze(&self, work: &mut Workspace, t: &mut GhostTiming, with_fir: bool)
         -> anyhow::Result<()>
     {
+        if self.real.len() == SMALL/2+1 {
+            return self.tiled(work, t, with_fir);
+        }
         let Workspace { input, re, im, delta, spectrum, product, scratch, .. } = work;
         let now = Instant::now();
         self.forward.process_with_scratch(input, spectrum, scratch)?;
@@ -296,6 +385,9 @@ impl GhostRemove {
         anyhow::ensure!(out.len() <= PAYLOAD && input.len() == out.len()+2*HALO);
         WORK.with(|slot| {
             let mut slot = slot.borrow_mut();
+            if slot.as_ref().is_some_and(|w| w.spectrum.len() != self.real.len()) {
+                *slot = None;
+            }
             let work = slot.get_or_insert_with(|| Workspace::new(self));
             self.run(input, out, work)
         })
@@ -309,7 +401,7 @@ impl GhostRemove {
         self.analyze(work, &mut t, true)?;
         t.h = start.elapsed();
         let start = Instant::now();
-        phase(&work.re, &work.im, &mut work.delta, &mut t, &mut work.phase);
+        phase(&work.re, &work.im, &mut work.delta, &mut t, &mut work.phase, self.real.len() == SMALL/2+1);
         t.z = start.elapsed();
         let start = Instant::now();
         for i in 0..N {
@@ -395,6 +487,26 @@ mod tests {
     }
 
     #[test]
+    fn tiled_fft_tracks_full_at_seams_and_after_mode_switch() {
+        let mut state = 123_u32;
+        let input: Vec<f32> = (0..N).map(|i| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            0.25 * (i as f64 * 0.69).sin() as f32 + 0.002*(state as i32 as f32 / i32::MAX as f32)
+        }).collect();
+        let full = GhostRemove::plan(false);
+        let fast = GhostRemove::plan(true);
+        let mut reference = vec![0.0; PAYLOAD];
+        let mut result = reference.clone();
+        full.process(&input, &mut reference).unwrap();
+        fast.process(&input, &mut result).unwrap();
+        for (i, (&a,&b)) in reference.iter().zip(&result).enumerate() {
+            assert!((a-b).abs() <= 2.0/32768.0, "sample {i}: {a} vs {b}");
+        }
+        full.process(&input, &mut result).unwrap();
+        assert_eq!(reference, result);
+    }
+
+    #[test]
     fn dropout_bypass_has_smooth_shoulders() {
         let mut env = vec![1.0; N];
         let i = N/2;
@@ -407,3 +519,4 @@ mod tests {
         assert_eq!(gain[i-15360],1.0);
     }
 }
+

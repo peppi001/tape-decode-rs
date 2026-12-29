@@ -144,6 +144,14 @@ The built-in coefficients were tuned on one recording. Check fine detail,
 moving edges and bright highlights on other tapes. Use the original capture
 without separate preprocessing. Other restoration switches remain independent.
 
+CPU test branch: the default path groups adjacent carrier windows and uses
+AVX2 peak detection when available. Set `TAPE_DECODE_GHOST_FAST=1` before
+running the same command with `--ghost-remove` to try 8192-sample overlap-save
+transforms and vector phase estimation on AVX2/FMA CPUs. Other CPUs use
+scalar phase estimation. This optional mode changes floating-point rounding
+and can change threshold decisions. Compare a short section first. Unset the
+variable or set it to 0 to return to the full transform. Both modes use CPU only.
+
 For a performance trace, prefix the same decode command with
 `RUST_LOG=info,ghost_remove=debug` on Linux. With no RUST_LOG override,
 `decode --debug` also enables these counters. Reports are cumulative every
