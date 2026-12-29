@@ -60,12 +60,13 @@ unsafe fn angles(yf: __m128, xf: __m128) -> __m128 {
 
 /// Requires AVX2 and FMA. Both slices must contain one complete RF block.
 #[target_feature(enable = "avx2,fma")]
-pub(super) unsafe fn frequency(re: &[f32], im: &[f32], out: &mut [f32]) {
+pub(super) unsafe fn frequency(re: &[f32], im: &[f32], out: &mut [f32], pad: usize) {
     assert_eq!(re.len(), N);
     assert_eq!(im.len(), N);
     assert_eq!(out.len(), N);
-    let mut i = MARGIN+1;
-    while i + 4 <= N-MARGIN {
+    assert!(pad == 0 || pad == MARGIN);
+    let mut i = pad+1;
+    while i + 4 <= N-pad {
         // Loads span i-1..=i+3 and stores span i..=i+3. Keep the two
         // products separately rounded just like the scalar decoder.
         unsafe {
@@ -80,7 +81,7 @@ pub(super) unsafe fn frequency(re: &[f32], im: &[f32], out: &mut [f32]) {
         }
         i += 4;
     }
-    for j in i..N-MARGIN {
+    for j in i..N-pad {
         out[j] = scalar_sample(re, im, j);
     }
 }
@@ -112,4 +113,79 @@ pub(super) unsafe fn collect(f: &[f32], sign: f32, peaks: &mut Vec<(f32, usize)>
         i += 8;
     }
     i
+}
+
+// Some host libraries round the ratio to f32 before atan. Keep those
+// on their native implementation in full-transform mode.
+pub(super) fn compatible() -> bool {
+    static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CHECK.get_or_init(|| {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("fma") {
+            return false;
+        }
+        let mut state = 0x54a71239_u32;
+        let mut random = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 8) as f32 / 16777216.0
+        };
+        for _ in 0..8192 {
+            let x: [f32; 4] = std::array::from_fn(|_| 0.01 + random());
+            let y: [f32; 4] = std::array::from_fn(|i| x[i]*(0.5+random()));
+            let mut got = [0.0_f32; 4];
+            // SAFETY: four lanes per array, both CPU features checked.
+            unsafe {
+                let v = angles(_mm_loadu_ps(y.as_ptr()), _mm_loadu_ps(x.as_ptr()));
+                _mm_storeu_ps(got.as_mut_ptr(), v);
+            }
+            if (0..4).any(|i| got[i].to_bits() != y[i].atan2(x[i]).to_bits()) {
+                return false;
+            }
+        }
+        true
+    })
+}
+
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn windows(d: &[f32], u: &mut [f32], f: &mut [f32], pad: usize) -> usize {
+    assert_eq!((d.len(), u.len(), f.len()), (N,N,N));
+    assert!(pad == 0 || pad == MARGIN);
+    let mut i = pad+4;
+    while i+8 <= N-pad-3 {
+        // SAFETY: all loads and stores are within i-4..=i+10.
+        unsafe {
+            let read = |j| _mm256_loadu_ps(d.as_ptr().add(j));
+            let v = |x| _mm256_set1_ps(x);
+            let mut sum = read(i-3);
+            for j in i-2..=i+3 { sum = _mm256_add_ps(sum, read(j)); }
+            let x = _mm256_sub_ps(_mm256_mul_ps(sum,v(6.3662/7.0)),v(4.45));
+            let clipped = _mm256_min_ps(v(1.4),_mm256_max_ps(v(-1.2),x));
+            let y = _mm256_mul_ps(_mm256_add_ps(sum,read(i-4)),v(6.3662/8.0));
+            _mm256_storeu_ps(u.as_mut_ptr().add(i),clipped);
+            _mm256_storeu_ps(f.as_mut_ptr().add(i),y);
+        }
+        i += 8;
+    }
+    i
+}
+
+#[test]
+fn vector_windows_and_checked_phase_match_scalar() {
+    if !is_x86_feature_detected!("avx2") { return; }
+    let re: Vec<_> = (0..N).map(|i| (i as f32*0.68).cos()).collect();
+    let im: Vec<_> = (0..N).map(|i| (i as f32*0.68).sin()).collect();
+    let mut d = vec![0.0; N];
+    for i in 1..N { d[i] = scalar_sample(&re,&im,i); }
+    let mut u = vec![0.0; N];
+    let mut f = vec![0.0; N];
+    // SAFETY: AVX2 checked above, compatible also checks FMA.
+    if compatible() {
+        unsafe { frequency(&re,&im,&mut u,0) };
+        assert!(d.iter().zip(&u).all(|(a,b)| a.to_bits()==b.to_bits()));
+    }
+    let end = unsafe { windows(&d,&mut u,&mut f,0) };
+    for j in 4..end {
+        let sum = d[j-3..=j+3].iter().sum::<f32>();
+        assert_eq!(u[j], (sum*(6.3662/7.0)-4.45).clamp(-1.2,1.4));
+        assert_eq!(f[j], (sum+d[j-4])*(6.3662/8.0));
+    }
 }

@@ -222,9 +222,10 @@ fn phase(re: &[f32], im: &[f32], delta: &mut [f32], timing: &mut GhostTiming,
     let mut from = pad+1;
     #[cfg(target_arch = "x86_64")]
     {
-        if fast && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+            && (fast || avx2::compatible()) {
             // SAFETY: both features are checked. All buffers have N samples.
-            unsafe { avx2::frequency(re, im, d) };
+            unsafe { avx2::frequency(re, im, d, pad) };
             from = end;
         }
     }
@@ -232,18 +233,10 @@ fn phase(re: &[f32], im: &[f32], delta: &mut [f32], timing: &mut GhostTiming,
     // Compute eight adjacent windows together, preserving the original
     // left-to-right f32 additions within each lane.
     let mut i = pad+4;
-    while i+8 <= end-3 {
-        let mut sums = [0.0_f32; 8];
-        for offset in 0..7 {
-            let base = i-3+offset;
-            for (s, &v) in sums.iter_mut().zip(&d[base..base+8]) { *s += v; }
-        }
-        for (lane, sum) in sums.into_iter().enumerate() {
-            let j = i+lane;
-            u[j] = (sum*(6.3662/7.0)-4.45).clamp(-1.2, 1.4);
-            f[j] = (sum+d[j-4])*(6.3662/8.0);
-        }
-        i += 8;
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 checked here, slice lengths checked by windows.
+        i = unsafe { avx2::windows(d, u, f, pad) };
     }
     for j in i..end-3 {
         let sum = d[j-3..=j+3].iter().sum::<f32>();
